@@ -1,7 +1,7 @@
 # SCGeometry 补充 FindSharedEdges 等 2D 折线拓扑能力实施文档
 
-**版本**：v1.5  
-**日期**：2026-12-01  
+**版本**：v1.16  
+**日期**：2026-12-02  
 **状态**：待实施（开发前审查修订）  
 **依据**：`D:\code\stablecore\Quantity\Docs\设计\SCGeometry补充FindSharedEdges需求.md`  
 **关联**：筏板边坡与变截面交互建模
@@ -56,7 +56,8 @@
 
 - 根 `CMakeLists.txt` 的公开头文件清单和源码清单；
 - `UnitTests/CMakeLists.txt` 的能力测试清单；
-- `Include/Geometry.h` 的统一公开头入口。
+- `Include/Geometry.h` 的统一公开头入口；
+- `docs/使用/使用说明.md`：开发完成后补充三个 API 的调用注意事项、容差边界、失败结果和使用限制。
 
 不新增 `SCPolyline2d` 的顶点修改接口，也不新增 `RebuildPolylineFromVertices` 公共 API。现有 `SCPolyline2d(std::vector<SCPoint2d>, SCPolylineClosure)` 构造函数已经覆盖一期直线折线重建，需求中的内部重建能力由该构造函数满足，避免扩大 `SCPolyline2d` 的 ABI 和职责。
 
@@ -69,6 +70,15 @@
 在 `Include/Core/PolylineTopology2d.h` 中定义：
 
 ```cpp
+#pragma once
+
+#include <cstddef>
+#include <vector>
+
+#include "Export/GeometryExport.h"
+#include "Geometry2d/SCPolyline2d.h"
+#include "Types/Geometry2d/SCPoint2.h"
+
 namespace Geometry
 {
     struct GEOMETRY_API SCSharedEdgeSpan2d
@@ -124,7 +134,7 @@ namespace Geometry
 }
 ```
 
-两个重载共用同一内部实现。第一个重载表示不设置最大命中距离；第二个重载在得到最近结果后执行距离门限判断，命中条件统一为 `distance <= maxDistance`，包括 `maxDistance == 0.0` 时的零距离命中。本实施文档的该边界定义作为本次开发的最终实现契约，需求文档中的注释和行为表应按此同步。
+两个重载共用同一内部实现。第一个重载表示不设置最大命中距离；第二个重载在得到最近结果后执行距离门限判断，命中条件统一为 `distance <= maxDistance`，包括 `maxDistance == 0.0` 时的零距离命中。本实施文档的该边界定义作为本次开发的最终实现契约；开发完成后，使用文档必须说明该边界和 `maxDistance` 的合法范围。
 
 ### 3.3 按边插入顶点
 
@@ -139,7 +149,7 @@ namespace Geometry
 }
 ```
 
-失败返回默认构造的空折线，使用 `IsValid() == false` 表示失败。当插入点与目标边端点距离不大于 `eps` 时返回原折线的值副本，不重复生成顶点。为保证重建结果的有效性，本实施文档将需求中的“距离小于 `eps`”边界统一收敛为“距离不大于 `eps`”，并将其作为本次开发的最终实现契约，需求文档中的相应行为表应按此同步。
+失败返回默认构造的空折线，使用 `IsValid() == false` 表示失败。当插入点与目标边端点距离不大于 `eps` 时返回原折线的值副本，不重复生成顶点。为保证重建结果的有效性，本实施文档将端点距离边界统一定义为“距离不大于 `eps`”，并将其作为本次开发的最终实现契约；开发完成后，使用文档必须说明该边界。
 
 ---
 
@@ -159,13 +169,13 @@ std::isfinite(eps) && eps > 0.0
 - `HitTestNearestSegment` 返回 `hit=false`；
 - `InsertVertexOnEdge` 返回无效空折线。
 
-`FindSharedEdges` 的有效结果记录实际使用的 `eps`；其他两个 API 的结果类型不携带 `epsUsed`。算法不自行放大、缩小或替换调用者容差。`FindSharedEdges` 使用调用者 `eps` 作为长度和坐标容差；角度判断统一使用 `angleEps = min(eps, std::nextafter(std::numbers::pi_v<double> / 2.0, 0.0))`，`IsParallel` 直接使用 `angleEps`，`ClassifyParallelSegmentProjection` 使用 `min(sin(angleEps), std::nextafter(1.0, 0.0))` 作为单位方向叉积阈值，并继续使用原始 `eps` 作为投影区间容差。这样即使调用者传入大于或等于 `pi/2` 的 `eps`，两个平行性判断仍使用同一角度边界，且不把长度容差直接当作分类器的角度参数。
+`FindSharedEdges` 的 `epsUsed` 规则统一为：只有完整通过输入校验并返回 `valid=true` 时记录实际使用的 `eps`；任何失败路径，包括输入结构无效、弧线以外的数值域预检失败、交点载荷非有限和公共边长度非有限，均返回 `valid=false`、空 `spans`、`epsUsed=0.0`。其他两个 API 的结果类型不携带 `epsUsed`。算法不自行放大、缩小或替换调用者容差。`FindSharedEdges` 使用调用者 `eps` 作为长度和坐标容差；角度判断统一使用 `angleEps = min(eps, std::nextafter(std::numbers::pi_v<double> / 2.0, 0.0))`，`IsParallel` 直接使用 `angleEps`，`ClassifyParallelSegmentProjection` 使用 `min(sin(angleEps), std::nextafter(1.0, 0.0))` 作为单位方向叉积阈值，并继续使用原始 `eps` 作为投影区间容差。这样即使调用者传入大于或等于 `pi/2` 的 `eps`，两个平行性判断仍使用同一角度边界，且不把长度容差直接当作分类器的角度参数。
 
 ### 4.2 几何输入
 
 - 点坐标必须有限；`FindSharedEdges` 还要求线段差分、长度、内积、叉积和交叠参数等查询中间值保持有限，无法满足该数值域时返回 `valid=false`。
 - 折线段必须非空、连续并能在 `eps` 下通过有效性检查。
-- `FindSharedEdges` 要求两条输入折线均为闭合折线；任一折线为开放折线时返回 `valid=false`。`HitTestNearestSegment` 和 `InsertVertexOnEdge` 仍支持开放折线。
+- `FindSharedEdges` 要求两条输入折线均为至少包含 3 个顶点的闭合折线；任一折线为开放折线，或闭合折线顶点数少于 3 时返回 `valid=false`。该门禁用于避免两个顶点的闭合折线生成两条反向但几何重合的边；需求文档仅作为背景依据，不作为本次开发的同步前置。`HitTestNearestSegment` 和 `InsertVertexOnEdge` 仍支持开放折线。
 - 空折线、无段折线或结构无效的折线属于无效输入；`FindSharedEdges` 返回 `valid=false`，其余两个 API 返回无命中或无效折线。只含有效弧线段的折线不属于此类，按弧线段契约返回有效空结果。
 - 结构损坏、含空段、非有限坐标或无法在给定容差下验证的折线，视为无效输入。
 - 当前 `SCPolyline2d::IsValid(eps)` 要求每条直线段长度严格大于 `eps`；因此含有长度不超过 `eps` 直线段的输入在查询入口即为无效。公共边长度阈值只适用于已经通过该输入门禁的重叠区间。`InsertVertexOnEdge` 对距离目标端点不大于 `eps` 的插入请求直接返回原折线，避免重建出无效短段。
@@ -180,7 +190,10 @@ std::isfinite(eps) && eps > 0.0
 ```text
 valid == true
 spans.empty() == true
+epsUsed == eps
 ```
+
+所有 `valid=false` 结果均要求 `spans.empty() == true` 且 `epsUsed == 0.0`，包括输入校验失败和查询过程中的数值域失败。
 
 `HitTestNearestSegment` 的 `hit` 表示是否找到满足输入条件的最近线段。无命中时不读取 `segmentIndex`、`nearestPoint` 和 `distance` 的业务含义。
 
@@ -192,7 +205,7 @@ spans.empty() == true
 
 实现使用线段两两扫描，复杂度为 `O(N × M)`，其中 `N` 和 `M` 分别为两条折线的边数。筏板轮廓通常不超过几十条边，本轮不引入空间索引、异步任务或缓存状态。
 
-公共边的定义是两个线段之间存在长度大于 `eps` 的重叠区间；共线关系沿用 `IntersectAll` 在 `eps` 下的近似判断，长度不大于 `eps` 的重叠区间视为零长度。为与现有 `ClassifyParallelSegmentProjection` 和 `IntersectAll` 的端点接触分类保持一致，本实施文档将需求文字中的“长度小于 `eps`”边界统一收敛为“长度不大于 `eps`”，并将其作为本次开发的最终实现契约，需求文档中的相应行为表应按此同步：
+公共边的定义是两个线段之间存在长度大于 `eps` 的重叠区间；共线关系沿用 `IntersectAll` 在 `eps` 下的近似判断，长度不大于 `eps` 的重叠区间视为零长度。为与现有 `ClassifyParallelSegmentProjection` 和 `IntersectAll` 的端点接触分类保持一致，本实施文档将公共边长度边界定义为“长度不大于 `eps`”时丢弃，并将其作为本次开发的最终实现契约；开发完成后，使用文档必须说明该边界：
 
 - 单点相交不生成 span；
 - 仅端点接触不生成 span；
@@ -203,17 +216,17 @@ spans.empty() == true
 ### 5.2 计算步骤
 
 1. 校验 `eps`。
-2. 校验两条折线；若任一输入为空、开放或无效，或线段数值域预检失败，返回无效结果。
+2. 校验两条折线；若任一输入为空、开放、闭合顶点数少于 3 或无效，或线段数值域预检失败，返回无效结果。
 3. 若两条折线均已通过结构、段有效性和数值域检查，且任一折线含弧线段，按一期契约返回有效空结果。
 4. 遍历 `polylineA` 的每条边 `aEdge` 和 `polylineB` 的每条边 `bEdge`。
 5. 通过 `SegmentAt` 获取段副本并确认段类型为 `Line`；段为空或类型不符时返回无效结果。
-6. 对每个线段对先执行与 `IsParallel` 的 `OverflowSafeUnit` 路径一致的前置检查：四个端点、两段方向差分、两段长度、单位方向和角度计算中间值均必须有限，且两段长度均大于 `eps`；检查失败立即清空结果并返回 `valid=false`。只有通过前置检查后，才调用 `IsParallel(aLine, bLine, angleEps)`；此时返回 `false` 仅表示正常不平行，应跳过当前边对。通过后使用 `ClassifyParallelSegmentProjection`，以与 `angleEps` 一致的单位方向叉积阈值和原始 `eps` 投影阈值确认两条线段的投影关系：`InvalidInput` 表示数值域或输入失败，立即清空结果并返回 `valid=false`；`NonParallel`、`NoPositiveLengthIntersection` 和 `EndpointTouch` 跳过当前边对；仅 `PositiveLengthIntersection` 继续后续步骤。调用 `IntersectAll` 前，执行与其线段-线段路径一致的完整数值域预检：`qp = q - p`、方向差分、两段长度、`firstParameterTolerance = eps / firstLength`、`secondParameterTolerance = eps / secondLength`、`rxs`、`qpxr`、`eps * max(firstLength, secondLength)`、`eps * firstLength`、`rr`、`ss`、用于计算 `t0`/`t1` 的点差和点积、`t0`、`t1`、`overlapStart`、`overlapEnd`、`overlapEnd + firstParameterTolerance`、非平行分支的 `Cross(qp, s)`、`Cross(qp, r)`、`t`、`u`、夹取后的参数，以及所有 `pointOnFirst` 插值点、第二段参数计算所需的点差、点积和除法结果均必须有限；任一检查失败立即返回 `valid=false`。重叠端点、投影参数和第二段参数在 `IntersectAll` 返回后继续检查。
+6. 对每个线段对先执行与 `IsParallel` 和 `ClassifyParallelSegmentProjection` 实际路径一致的前置检查：四个端点、两段方向差分、两段长度、单位方向、分类器投影值、角度/方向叉积和相关中间值均必须有限，且两段长度均大于 `eps`；检查失败立即清空结果并返回 `valid=false`。只有通过前置检查后，才调用 `IsParallel(aLine, bLine, angleEps)`；此时返回 `false` 仅表示正常不平行，应跳过当前边对。通过后使用 `ClassifyParallelSegmentProjection`，以与 `angleEps` 一致的单位方向叉积阈值和原始 `eps` 投影阈值确认两条线段的投影关系：`InvalidInput` 表示数值域或输入失败，立即清空结果并返回 `valid=false`；`NonParallel`、`NoPositiveLengthIntersection` 和 `EndpointTouch` 跳过当前边对；仅 `PositiveLengthIntersection` 继续后续步骤。调用 `IntersectAll` 前，仅预检其线段-线段路径实际会计算的值：`qp`（含溢出回退后的差分和 `offsetScale`）、两段长度、单位方向、`det`、`offsetCross`、平行/共线阈值、非平行分支的 `numeratorCross`、`t`、`u` 及 `pointAt` 插值结果；不额外引入当前实现没有计算的 `rr`、`ss`、`t0`、`t1` 等失败条件。当 `det == 0.0` 时必须同步复核现有回退分支：计算 `rawDet = Cross(r, s)` 和 `rawOffsetCross = Cross(qp, r)`；仅当 `rawDet` 有限且非零、`rawOffsetCross` 有限时切换为原始方向路径，并检查 `firstParameterScale`、`secondParameterScale`、回退后的 `parallelThreshold`、`collinearThreshold` 及后续 `numeratorCross`、`t`、`u` 等浮点值的有限性；同时确认布尔值 `useRawDirections` 与是否采用原始方向回退分支一致。回退条件不满足时保留现有零行列式路径，不因未采用的 `rawDet` 或 `rawOffsetCross` 单独新增失败。参与当前分支的浮点值任一非有限时立即返回 `valid=false`；`IntersectAll` 返回后继续检查重叠端点、参数和第二段参数。
 7. 对通过分类且已通过数值域预检的线段调用现有 `IntersectAll(aLine, bLine, eps)`，遍历其返回的 `std::vector<SCSegmentIntersection2d>`：仅处理 `kind == SCIntersectionKind2d::Overlap` 且 `pointCount == 2`、包含两个有效端点和有限参数的结果；`Point` 等点交结果跳过。若 `kind == Overlap` 但 `pointCount != 2`，或任一返回结果中的端点、参数非有限，立即清空结果并返回 `valid=false`；全部结果均为空或仅为点交时，表示该边对没有正长度公共边，继续处理下一对边。
-8. 计算两个端点之间的一阶距离。长度非有限或 `length <= eps` 时丢弃。
+8. 计算两个端点之间的一阶距离。长度非有限时清空已累积结果并返回 `valid=false`；仅当长度有限且 `length <= eps` 时丢弃当前 span。
 9. 保留两条输入边对应的重叠参数，再按统一方向规则写入 `startPoint`、`endPoint` 和方向标志。
 10. 按稳定规则排序，返回结果。
 
-不重新实现需求文档中的“扩展为无限直线再求交”。`IsParallel` 负责角度预筛选，`ClassifyParallelSegmentProjection` 负责投影区间关系，`IntersectAll` 负责有限线段重叠端点、参数和载荷提取。公共边实现接受 `IntersectAll` 在 `eps` 容差下认定的近似共线结果；长度不大于 `eps` 的结果统一丢弃。为区分“没有公共边”和“数值计算失败”，新增源文件中的私有数值域预检必须复用 `IntersectAll` 线段-线段路径的判定条件；分类器返回 `InvalidInput`、预检失败或任一返回载荷非有限时统一清空结果并返回 `valid=false`，只有通过预检且全部返回结果为空或为点交时才表示当前边对没有正长度公共边。
+不重新实现既有方案中的“扩展为无限直线再求交”。`IsParallel` 负责角度预筛选，`ClassifyParallelSegmentProjection` 负责投影区间关系，`IntersectAll` 负责有限线段重叠端点、参数和载荷提取。公共边实现接受 `IntersectAll` 在 `eps` 容差下认定的近似共线结果；长度不大于 `eps` 的结果统一丢弃。为区分“没有公共边”和“数值计算失败”，新增源文件中的私有数值域预检必须复用 `IntersectAll` 线段-线段路径的判定条件；分类器返回 `InvalidInput`、预检失败或任一返回载荷非有限时统一清空结果并返回 `valid=false`，只有通过预检且全部返回结果为空或为点交时才表示当前边对没有正长度公共边。
 
 ### 5.3 端点和方向规则
 
@@ -242,16 +255,16 @@ spans.empty() == true
 
 | 场景 | 实施结果 |
 |---|---|
-| 无接触（两条输入均有效） | `valid=true`，`spans` 为空 |
-| 仅端点接触 | 不产生 span |
+| 无接触（两条输入均有效） | `valid=true`，`spans` 为空，`epsUsed == eps` |
+| 仅端点接触 | `valid=true`，不产生 span，`epsUsed == eps` |
 | 完整共享一条边 | 生成一个覆盖该边的 span |
 | 只共享一部分边 | 生成一个正长度 span |
 | A 的一条边跨越 B 的多条共线边 | 按 B 的边界切成多个 span，各自保留索引 |
 | 共享多条不相邻边 | 各自生成独立 span，不跨边合并 |
-| 交叉或在 `eps` 容差下不共线 | 不产生 span |
-| 含弧线段 | `valid=true`，`spans` 为空 |
-| 非法容差 | `valid=false` |
-| 非有限或结构无效输入 | `valid=false` |
+| 交叉或在 `eps` 容差下不共线 | `valid=true`，不产生 span，`epsUsed == eps` |
+| 含弧线段 | `valid=true`，`spans` 为空，`epsUsed == eps` |
+| 非法容差 | `valid=false`，`spans` 为空，`epsUsed == 0.0` |
+| 非有限或结构无效输入 | `valid=false`，`spans` 为空，`epsUsed == 0.0` |
 
 ---
 
@@ -364,11 +377,11 @@ spans.empty() == true
 
 新增 `UnitTests/Capabilities/Core/TestPolylineTopology2d.cpp`，并加入 `UnitTests/CMakeLists.txt` 的 `SCGEOMETRY_CAPABILITY_TEST_SOURCES`。
 
-测试只依赖公开 API，不能直接访问 `SCPolyline2d::Impl` 或其他内部实现。测试名称按能力划分为：
+测试只依赖公开 API，不能直接访问 `SCPolyline2d::Impl` 或其他内部实现。单一测试文件内按以下测试套件命名，下面是用例前缀而不是额外测试文件：
+- `FindSharedEdgesTest`：使用 `TEST(FindSharedEdgesTest, ...)`；
+- `HitTestNearestSegmentTest`：使用 `TEST(HitTestNearestSegmentTest, ...)`；
+- `InsertVertexOnEdgeTest`：使用 `TEST(InsertVertexOnEdgeTest, ...)`。
 
-- `FindSharedEdgesTest.*`
-- `HitTestNearestSegmentTest.*`
-- `InsertVertexOnEdgeTest.*`
 
 ---
 
@@ -381,21 +394,21 @@ spans.empty() == true
 | 编号 | 场景 | 主要断言 |
 |---|---|---|
 | FS-1 | 独立矩形 | `valid=true`、空结果、`epsUsed == eps` |
-| FS-2 | 完整共享边 | 恰好一条 span、长度正确、索引正确 |
-| FS-3 | 半边重叠 | 只返回重叠区间，长度大于 `eps` |
-| FS-4 | L 形轮廓共享边 | 不受其他边干扰 |
-| FS-5 | 两条不相邻公共边 | 返回两条独立 span |
-| FS-6 | 多条边轮廓共边 | 所有正长度公共区间均可定位 |
-| FS-7 | 仅端点接触 | 不返回 span |
-| FS-8 | 一边跨越多边 | 按边界切分且索引保持 |
-| FS-9 | 含弧线段 | `valid=true`、空结果 |
+| FS-2 | 完整共享边 | `valid=true`、`epsUsed == eps`、恰好一条 span、长度正确、索引正确 |
+| FS-3 | 半边重叠 | `valid=true`、`epsUsed == eps`，只返回重叠区间，长度大于 `eps` |
+| FS-4 | L 形轮廓共享边 | `valid=true`、`epsUsed == eps`，不受其他边干扰 |
+| FS-5 | 两条不相邻公共边 | `valid=true`、`epsUsed == eps`，返回两条独立 span |
+| FS-6 | 多条边轮廓共边 | `valid=true`、`epsUsed == eps`，所有正长度公共区间均可定位 |
+| FS-7 | 仅端点接触 | `valid=true`、空 `spans`、`epsUsed == eps` |
+| FS-8 | 一边跨越多边 | `valid=true`、`epsUsed == eps`，按边界切分且索引保持 |
+| FS-9 | 含弧线段 | `valid=true`、空结果、`epsUsed == eps` |
 | FS-10 | `0`、负数、NaN、无穷 eps | `valid=false`、空 `spans`、`epsUsed == 0.0` |
-| FS-11 | 最小有效闭合折线（两个有效顶点） | `valid=true`，可完成查询，不越界 |
-| FS-12 | 开放折线输入 | `valid=false` |
-| FS-13 | 反向共享边 | 两个方向标志分别正确 |
-| FS-14 | 容差临界重叠 | `length <= eps` 被丢弃，稍大于 `eps` 的重叠被保留 |
-| FS-15 | 相同输入重复查询 | span 顺序和字段完全稳定 |
-| FS-16 | 不同 `eps` 和偏移量的平行边界 | 将 `polylineA`、`polylineB` 均设为同一个 `H=1e200` 闭合矩形 `[ (0,0), (H,0), (H,H), (0,H) ]`，使扫描过程中包含 A 的底边与 B 的顶边这一预期触发 `qpxr` 溢出的候选边对；验证各点、各段长度和闭合折线总长度仍有限，且整体 `FindSharedEdges` 返回 `valid=false`、空 `spans`。另在 `|x|、|y| <= 1e6` 的正常坐标范围内，分别使用 `eps={1e-6, 1e-3}` 与偏移量 `{0.5*eps, eps, 2*eps}`，验证角度容差和投影容差的分工；同时覆盖 `eps` 接近、等于和超过 `pi/2` 的情况，验证 `IsParallel` 与 `ClassifyParallelSegmentProjection` 使用一致的角度边界 |
+| FS-11 | 两个有效顶点的闭合折线 | `valid=false`、空 `spans`、`epsUsed == 0.0`，拒绝反向重复边语义 |
+| FS-12 | 开放折线输入 | `valid=false`、空 `spans`、`epsUsed == 0.0` |
+| FS-13 | 反向共享边 | `valid=true`、`epsUsed == eps`，两个方向标志分别正确 |
+| FS-14 | 容差临界重叠 | `valid=true`、`epsUsed == eps`，`length <= eps` 被丢弃，稍大于 `eps` 的重叠被保留 |
+| FS-15 | 相同输入重复查询 | `valid=true`、`epsUsed == eps`，span 顺序和字段完全稳定 |
+| FS-16 | 极大有限坐标导致数值预检失败，以及不同 `eps` 和偏移量的平行边界 | 使用显式 `eps = Geometry::kDefaultEpsilon`，构造两条边长 `L=1e300` 的闭合矩形：`polylineA` 顶点为 `[ (1e308,0), (1e308+L,0), (1e308+L,L), (1e308,L) ]`，`polylineB` 顶点为 `[ (-1e308,0), (-1e308+L,0), (-1e308+L,L), (-1e308,L) ]`；各点、各段长度和每条折线总长度均应有限，但两轮廓间的投影差分在分类器/交集预检中不可表示，整体 `FindSharedEdges` 应返回 `valid=false`、空 `spans`、`epsUsed == 0.0`。正常坐标边界统一使用闭合三角形：`A(d)` 顶点固定为 `[ (0,0), (L,0), (0,L) ]`，`B(d)` 顶点固定为 `[ (0,d), (L,d), (L,L+d) ]`，其中目标边均为 `edgeIndex=0`、长度为 `L=1e6`，其余边不与目标边平行重叠；对每个 `eps` 逐一测试全部三个偏移量 `d={0.5*eps, eps, 2*eps}`，即覆盖 5×3 组组合；预期 `d=0.5*eps` 和 `d=eps` 时 `spans.size()==1`，且唯一 span 的 `aEdgeIndex=0,bEdgeIndex=0` 并具有正长度，`d=2*eps` 时 `spans.empty()`，所有组合均为 `valid=true`、`epsUsed==eps`。角度边界使用固定闭合三角形 `A90` 顶点 `[ (0,0), (L,0), (L/2,L) ]`、`B90` 顶点 `[ (0,0), (0,L), (L,1.2*L) ]`，两条目标边仍为索引 `0`，仅共享一个端点且其余边方向不重合；对同一组 `eps`，预期均为 `valid=true`、空 `spans`、`epsUsed==eps`，以验证夹角恰为 `pi/2` 时 `IsParallel` 和 `ClassifyParallelSegmentProjection` 始终不判为平行；`IntersectAll` 保持现有按线段长度缩放的方向阈值，并在该构造下不产生额外 span |
 
 ### 9.2 HitTestNearestSegment
 
@@ -412,7 +425,7 @@ spans.empty() == true
 | HT-7 | 等距两条边 | 返回较小索引 |
 | HT-8 | 弧线段折线 | 使用调用者 `eps` 验证弧线，按同一 `eps` 计算投影参数容差、夹取参数并检查有限结果 |
 | HT-9 | 非法点、非法 eps、非法 maxDistance | `hit=false` |
-| HT-10 | 极大有限坐标 | 距离有限时结果有效，不因距离中间溢出误报 |
+| HT-10 | 极大有限坐标 | 使用线段 `[(0, 0), (1e200, 0)]` 和查询点 `(5e199, 1e189)`；验证 `segmentIndex == 0`，投影参数满足 `abs(parameter - 0.5) <= 1e-12`，投影点满足 `abs(projectedX - 5e199) <= 1e-12 * 1e199`、`abs(projectedY) <= 1e-12 * 1e189`，距离使用相对误差 `abs(distance - 1e189) <= 1e-12 * 1e189`，上述值均有限并返回 `hit=true`，不以平方距离中间值判断失败；测试数据避免在 `1e200` 基准值上叠加远小于其有效精度的增量|
 
 ### 9.3 InsertVertexOnEdge
 
@@ -439,7 +452,7 @@ spans.empty() == true
 - 新符号均带 `GEOMETRY_API`；
 - 新增实现显式包含所使用的标准头文件，例如 `<algorithm>`、`<cmath>`、`<cstddef>`、`<numbers>` 和 `<vector>`；
 - 不通过默认容差覆盖调用者显式传入的 `eps`；
-- 公共边长度按 `length <= eps` 丢弃，距离比较使用一阶距离，不能以平方距离溢出替代有效性判断；
+- 公共边长度按 `length <= eps` 丢弃；`length` 非有限时必须清空结果并返回 `valid=false`，且该分支在静态复核中单独确认；距离比较使用一阶距离，不能以平方距离溢出替代有效性判断；
 - 不把单点相交误报为公共边；
 - 不修改输入折线；
 - 不使用未声明的内部类或生成目录文件；
@@ -454,7 +467,7 @@ spans.empty() == true
 
 ### 阶段一：公共接口
 
-1. 开始代码实现前，必须先同步需求文档中的三处边界契约：`maxDistance` 命中条件改为 `distance <= maxDistance`；重叠长度 `<= eps` 时丢弃；插入点到目标端点距离 `<= eps` 时返回原折线。同步必须同时更新需求文档的注释、行为表和测试边界；同步未完成时不得进入代码实现。完成同步后再创建 `Core/PolylineTopology2d.h`。
+1. 需求文档仅作为背景依据，不要求同步或修改；开始代码实现前，必须冻结本实施文档当前版本，并确认开发以本文的 API、边界、失败结果和验收矩阵为唯一实现契约。开发完成后，必须在使用文档中说明 `maxDistance`、`eps`、闭合折线顶点数、弧线段处理、`edgeIndex` 越界和 `epsUsed` 失败语义等调用注意事项。完成契约冻结后，才可创建头文件、修改 CMake、编写代码并进入后续阶段。
 2. 加入结果结构和三个函数声明。
 3. 检查公共头的最小依赖和 `GEOMETRY_API` 标记。
 4. 接入 `Geometry.h`、根 CMake 公开头清单。
@@ -484,7 +497,7 @@ spans.empty() == true
 1. 创建 Core 能力测试文件。
 2. 将测试文件加入 UnitTests CMake 清单。
 3. 按 FS、HT、IV 矩阵补齐正常、边界、失败和确定性断言。
-4. 对照本文件和需求文档逐项复核接口与行为。
+4. 对照本文件逐项复核接口与行为，并在开发完成后补充使用文档中的调用注意事项。
 
 ---
 
@@ -535,6 +548,7 @@ SCGeometry 不读取 Quantity 的 `DrawObject`、JSON、标高或构件类型字
 - `HitTestNearestSegment` 的等距裁决稳定；
 - `InsertVertexOnEdge` 不修改原始折线，且开放、闭合折线均保持连续性；
 - 公共 API 的头文件独立包含和安装后消费者检查由工程验收完成；
+- `docs/使用/使用说明.md` 已补充 `maxDistance`、`eps`、闭合折线顶点数、弧线段处理、`edgeIndex` 越界和 `epsUsed` 失败语义等调用注意事项。
 - 动态编译与测试通过后，另行更新本文状态和验收记录。
 
 
