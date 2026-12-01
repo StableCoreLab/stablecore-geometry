@@ -1072,6 +1072,17 @@ namespace Geometry
             }
             splitSegments = SubdivideRawSegments(splitSegments, eps);
             splitSegments = RemoveDuplicateSegments(splitSegments, eps);
+            if (!options.allowFakeEdges && !options.removeBranches)
+            {
+                const VertexGraph2d graph = BuildVertexGraph(splitSegments, eps);
+                for (const std::size_t degree : graph.degrees)
+                {
+                    if (degree == 1U)
+                    {
+                        return {};
+                    }
+                }
+            }
             splitSegments = PruneDanglingSegments(std::move(splitSegments), eps);
             if (splitSegments.empty())
             {

@@ -968,6 +968,485 @@ namespace Geometry
                                          polyline.IsClosed(), epsilon);
     }
 
+
+    namespace
+    {
+        [[nodiscard]] SCPolyline2d EmptyClosedPolyline()
+        {
+            return SCPolyline2d(SCPolylineClosure::Closed);
+        }
+
+        [[nodiscard]] bool IsLineRing(const SCPolyline2d& ring)
+        {
+            return !ring.HasNonLineSegments();
+        }
+
+        [[nodiscard]] double JoinDistanceLimit(double previousDistance,
+                                               double nextDistance,
+                                               const SCOffsetOptions2d& options)
+        {
+            return std::max(std::abs(previousDistance), std::abs(nextDistance)) *
+                   std::max(1.0, options.miterLimit);
+        }
+
+        struct LineJoinResult
+        {
+            bool success{false};
+            std::optional<SCLineSegment2d> connector{};
+        };
+
+        [[nodiscard]] LineJoinResult JoinLineOffsetSegments(SCLineSegment2d& previous,
+                                                             SCLineSegment2d& current,
+                                                             const SCPoint2d& sourceVertex,
+                                                             double previousDistance,
+                                                             double nextDistance,
+                                                             const SCOffsetOptions2d& options,
+                                                             double epsilon)
+        {
+            const SCPoint2d previousEnd = previous.endPoint;
+            const SCPoint2d currentStart = current.startPoint;
+            if (previousEnd.AlmostEquals(currentStart, epsilon))
+            {
+                current.startPoint = previousEnd;
+                return {true, std::nullopt};
+            }
+
+            bool intersectionSuccess = false;
+            const SCPoint2d joined = IntersectLines(previous.startPoint,
+                                                     previous.endPoint - previous.startPoint,
+                                                     current.startPoint,
+                                                     current.endPoint - current.startPoint,
+                                                     intersectionSuccess,
+                                                     epsilon);
+            const double maxJoinDistance = JoinDistanceLimit(previousDistance, nextDistance, options);
+            if (intersectionSuccess && joined.IsValid() && std::isfinite(maxJoinDistance) &&
+                Distance(joined, sourceVertex) <= maxJoinDistance + epsilon)
+            {
+                previous.endPoint = joined;
+                current.startPoint = joined;
+                return {true, std::nullopt};
+            }
+
+            if (std::abs(previousDistance - nextDistance) <= epsilon)
+            {
+                const SCVector2d previousNormal = LeftNormal(previous.endPoint - previous.startPoint, epsilon);
+                const SCVector2d currentNormal = LeftNormal(current.endPoint - current.startPoint, epsilon);
+                const SCVector2d direction = BlendedNormalDirection(previousNormal, currentNormal);
+                const double fallbackDistance = std::copysign(
+                    std::min(std::abs(previousDistance), maxJoinDistance), previousDistance);
+                const SCPoint2d fallback = sourceVertex + direction * fallbackDistance;
+                if (!fallback.IsValid())
+                {
+                    return {};
+                }
+                previous.endPoint = fallback;
+                current.startPoint = fallback;
+                return {true, std::nullopt};
+            }
+
+            const SCLineSegment2d connector(previousEnd, currentStart);
+            if (!connector.IsValid(epsilon))
+            {
+                return {};
+            }
+            return {true, connector};
+        }
+
+        [[nodiscard]] SCPolyline2d OffsetLinePolylinePerSide(
+            const SCPolyline2d& ring,
+            std::span<const double> effectiveDistances,
+            const SCOffsetOptions2d& options,
+            double epsilon)
+        {
+            if (!ring.IsValid(epsilon) || !ring.IsClosed() || ring.SegmentCount() < 3 ||
+                effectiveDistances.size() != ring.SegmentCount() || !IsLineRing(ring))
+            {
+                return EmptyClosedPolyline();
+            }
+
+            const std::size_t segmentCount = ring.SegmentCount();
+            std::vector<SCLineSegment2d> offsetSegments;
+            offsetSegments.reserve(segmentCount);
+            for (std::size_t i = 0; i < segmentCount; ++i)
+            {
+                const std::unique_ptr<ISCSegment2d> source = ring.SegmentAt(i);
+                if (source == nullptr || source->Kind() != SCSegmentKind2d::Line)
+                {
+                    return EmptyClosedPolyline();
+                }
+                const SCLineSegment2d offset = Offset(static_cast<const SCLineSegment2d&>(*source),
+                                                      effectiveDistances[i], epsilon);
+                if (!offset.IsValid(epsilon))
+                {
+                    return EmptyClosedPolyline();
+                }
+                offsetSegments.push_back(offset);
+            }
+
+            std::vector<std::optional<SCLineSegment2d>> connectors(segmentCount);
+            for (std::size_t vertexIndex = 0; vertexIndex < segmentCount; ++vertexIndex)
+            {
+                const std::size_t previousIndex = (vertexIndex + segmentCount - 1) % segmentCount;
+                const LineJoinResult join = JoinLineOffsetSegments(
+                    offsetSegments[previousIndex],
+                    offsetSegments[vertexIndex],
+                    ring.VertexAt(vertexIndex),
+                    effectiveDistances[previousIndex],
+                    effectiveDistances[vertexIndex],
+                    options,
+                    epsilon);
+                if (!join.success)
+                {
+                    return EmptyClosedPolyline();
+                }
+                connectors[vertexIndex] = join.connector;
+            }
+
+            std::vector<std::shared_ptr<ISCSegment2d>> output;
+            output.reserve(segmentCount * 2);
+            for (std::size_t segmentIndex = 0; segmentIndex < segmentCount; ++segmentIndex)
+            {
+                if (!offsetSegments[segmentIndex].IsValid(epsilon))
+                {
+                    return EmptyClosedPolyline();
+                }
+                output.push_back(std::make_shared<SCLineSegment2d>(offsetSegments[segmentIndex]));
+                const std::size_t nextVertex = (segmentIndex + 1) % segmentCount;
+                if (connectors[nextVertex].has_value())
+                {
+                    output.push_back(std::make_shared<SCLineSegment2d>(*connectors[nextVertex]));
+                }
+            }
+
+            SCPolyline2d result(std::move(output), SCPolylineClosure::Closed);
+            return result.IsValid(epsilon) ? result : EmptyClosedPolyline();
+        }
+
+        [[nodiscard]] bool IsLineSegment(const std::shared_ptr<ISCSegment2d>& segment)
+        {
+            return segment != nullptr && segment->Kind() == SCSegmentKind2d::Line;
+        }
+
+        [[nodiscard]] SCPolyline2d OffsetSegmentPolylinePerSide(
+            const SCPolyline2d& ring,
+            std::span<const double> effectiveDistances,
+            const SCOffsetOptions2d& options,
+            double epsilon)
+        {
+            if (!ring.IsValid(epsilon) || !ring.IsClosed() || ring.SegmentCount() < 3 ||
+                effectiveDistances.size() != ring.SegmentCount())
+            {
+                return EmptyClosedPolyline();
+            }
+
+            const std::size_t segmentCount = ring.SegmentCount();
+            std::vector<std::shared_ptr<ISCSegment2d>> segments;
+            segments.reserve(segmentCount);
+            for (std::size_t i = 0; i < segmentCount; ++i)
+            {
+                const std::unique_ptr<ISCSegment2d> source = ring.SegmentAt(i);
+                if (source == nullptr)
+                {
+                    return EmptyClosedPolyline();
+                }
+
+                if (source->Kind() == SCSegmentKind2d::Line)
+                {
+                    const SCLineSegment2d offset = Offset(static_cast<const SCLineSegment2d&>(*source),
+                                                          effectiveDistances[i], epsilon);
+                    if (!offset.IsValid(epsilon))
+                    {
+                        return EmptyClosedPolyline();
+                    }
+                    segments.push_back(std::make_shared<SCLineSegment2d>(offset));
+                }
+                else if (source->Kind() == SCSegmentKind2d::Arc)
+                {
+                    const SCArcSegment2d offset = Offset(static_cast<const SCArcSegment2d&>(*source),
+                                                         effectiveDistances[i], epsilon);
+                    if (!offset.IsValid(epsilon))
+                    {
+                        return EmptyClosedPolyline();
+                    }
+                    segments.push_back(std::make_shared<SCArcSegment2d>(offset));
+                }
+                else
+                {
+                    return EmptyClosedPolyline();
+                }
+            }
+
+            std::vector<std::optional<SCLineSegment2d>> connectors(segmentCount);
+            for (std::size_t vertexIndex = 0; vertexIndex < segmentCount; ++vertexIndex)
+            {
+                const std::size_t previousIndex = (vertexIndex + segmentCount - 1) % segmentCount;
+                const std::shared_ptr<ISCSegment2d>& previous = segments[previousIndex];
+                const std::shared_ptr<ISCSegment2d>& current = segments[vertexIndex];
+                if (IsLineSegment(previous) && IsLineSegment(current))
+                {
+                    SCLineSegment2d previousLine = static_cast<const SCLineSegment2d&>(*previous);
+                    SCLineSegment2d currentLine = static_cast<const SCLineSegment2d&>(*current);
+                    const LineJoinResult join = JoinLineOffsetSegments(
+                        previousLine,
+                        currentLine,
+                        ring.VertexAt(vertexIndex),
+                        effectiveDistances[previousIndex],
+                        effectiveDistances[vertexIndex],
+                        options,
+                        epsilon);
+                    if (!join.success)
+                    {
+                        return EmptyClosedPolyline();
+                    }
+                    segments[previousIndex] = std::make_shared<SCLineSegment2d>(previousLine);
+                    segments[vertexIndex] = std::make_shared<SCLineSegment2d>(currentLine);
+                    connectors[vertexIndex] = join.connector;
+                    continue;
+                }
+
+                const SCPoint2d previousEnd = previous->EndPoint();
+                const SCPoint2d currentStart = current->StartPoint();
+                if (previousEnd.AlmostEquals(currentStart, epsilon))
+                {
+                    continue;
+                }
+
+                const SCLineSegment2d connector(previousEnd, currentStart);
+                const double maxJoinDistance = JoinDistanceLimit(
+                    effectiveDistances[previousIndex], effectiveDistances[vertexIndex], options);
+                if (!connector.IsValid(epsilon) || !std::isfinite(maxJoinDistance) ||
+                    connector.Length() > maxJoinDistance + epsilon)
+                {
+                    return EmptyClosedPolyline();
+                }
+                connectors[vertexIndex] = connector;
+            }
+
+            std::vector<std::shared_ptr<ISCSegment2d>> output;
+            output.reserve(segmentCount * 2);
+            for (std::size_t segmentIndex = 0; segmentIndex < segmentCount; ++segmentIndex)
+            {
+                if (segments[segmentIndex] == nullptr)
+                {
+                    return EmptyClosedPolyline();
+                }
+                output.push_back(segments[segmentIndex]);
+                const std::size_t nextVertex = (segmentIndex + 1) % segmentCount;
+                if (connectors[nextVertex].has_value())
+                {
+                    output.push_back(std::make_shared<SCLineSegment2d>(*connectors[nextVertex]));
+                }
+            }
+
+            SCPolyline2d result(std::move(output), SCPolylineClosure::Closed);
+            return result.IsValid(epsilon) ? result : EmptyClosedPolyline();
+        }
+
+        [[nodiscard]] SCPolygon2d AssembleOffsetPolygon(SCPolyline2d offsetOuter,
+                                                         std::vector<SCPolyline2d> generatedHoles,
+                                                         const SCPolygon2d& source,
+                                                         double epsilon)
+        {
+            if (!offsetOuter.IsClosed() || offsetOuter.SegmentCount() < 3 || !offsetOuter.IsValid(epsilon))
+            {
+                return {};
+            }
+
+            std::vector<SCPolyline2d> sourceHoles;
+            sourceHoles.reserve(source.HoleCount());
+            for (std::size_t i = 0; i < source.HoleCount(); ++i)
+            {
+                const SCPolyline2d hole = source.HoleAt(i);
+                if (!hole.IsValid(epsilon) || !hole.IsClosed() || hole.PointCount() == 0 ||
+                    LocatePoint(hole.VertexAt(0), offsetOuter, epsilon) != SCPointContainment2d::Inside)
+                {
+                    return {};
+                }
+                sourceHoles.push_back(hole);
+            }
+
+            for (const SCPolyline2d& hole : generatedHoles)
+            {
+                if (!hole.IsValid(epsilon) || !hole.IsClosed())
+                {
+                    return {};
+                }
+            }
+
+            const auto compareLineHoles = [&](const SCPolyline2d& first,
+                                              const SCPolyline2d& second,
+                                              bool allowEqual) {
+                if (first.HasNonLineSegments() || second.HasNonLineSegments())
+                {
+                    return true;
+                }
+                const PolygonContainment2d relation = Relate(
+                    SCPolygon2d(first), SCPolygon2d(second), epsilon);
+                if (relation == PolygonContainment2d::Equal)
+                {
+                    return allowEqual;
+                }
+                return relation == PolygonContainment2d::Disjoint;
+            };
+
+            for (std::size_t i = 0; i < generatedHoles.size(); ++i)
+            {
+                for (std::size_t j = i + 1; j < generatedHoles.size(); ++j)
+                {
+                    if (!compareLineHoles(generatedHoles[i], generatedHoles[j], false))
+                    {
+                        return {};
+                    }
+                }
+            }
+            for (std::size_t i = 0; i < sourceHoles.size(); ++i)
+            {
+                for (std::size_t j = i + 1; j < sourceHoles.size(); ++j)
+                {
+                    if (!compareLineHoles(sourceHoles[i], sourceHoles[j], false))
+                    {
+                        return {};
+                    }
+                }
+            }
+
+            std::vector<SCPolyline2d> holes;
+            holes.reserve(generatedHoles.size() + sourceHoles.size());
+            for (SCPolyline2d& hole : generatedHoles)
+            {
+                holes.push_back(std::move(hole));
+            }
+            for (SCPolyline2d& sourceHole : sourceHoles)
+            {
+                bool duplicateGeneratedHole = false;
+                if (!sourceHole.HasNonLineSegments())
+                {
+                    for (const SCPolyline2d& generatedHole : holes)
+                    {
+                        if (generatedHole.HasNonLineSegments())
+                        {
+                            continue;
+                        }
+                        const PolygonContainment2d relation = Relate(
+                            SCPolygon2d(sourceHole), SCPolygon2d(generatedHole), epsilon);
+                        if (relation == PolygonContainment2d::Equal)
+                        {
+                            duplicateGeneratedHole = true;
+                            break;
+                        }
+                        if (relation != PolygonContainment2d::Disjoint)
+                        {
+                            return {};
+                        }
+                    }
+                }
+                if (!duplicateGeneratedHole)
+                {
+                    holes.push_back(std::move(sourceHole));
+                }
+            }
+
+            SCPolygon2d result(std::move(offsetOuter), std::move(holes));
+            return result.IsValid(epsilon) ? result : SCPolygon2d{};
+        }
+
+        [[nodiscard]] SCPolygon2d OffsetPolygonPerSideImpl(
+            const SCPolygon2d& polygon,
+            std::span<const double> perSideDistances,
+            SCOffsetOptions2d options,
+            double epsilon)
+        {
+            if (!(epsilon > 0.0) || !std::isfinite(epsilon) || !polygon.IsValid(epsilon))
+            {
+                return {};
+            }
+
+            const SCPolyline2d outerRing = polygon.OuterRing();
+            if (!outerRing.IsClosed() || outerRing.SegmentCount() < 3 ||
+                perSideDistances.size() != outerRing.SegmentCount())
+            {
+                return {};
+            }
+            for (const double distance : perSideDistances)
+            {
+                if (!std::isfinite(distance))
+                {
+                    return {};
+                }
+            }
+            if (!std::isfinite(options.miterLimit))
+            {
+                return {};
+            }
+            options.miterLimit = std::max(1.0, options.miterLimit);
+
+            for (std::size_t i = 0; i < outerRing.SegmentCount(); ++i)
+            {
+                const std::unique_ptr<ISCSegment2d> segment = outerRing.SegmentAt(i);
+                if (segment == nullptr || (segment->Kind() != SCSegmentKind2d::Line &&
+                                            segment->Kind() != SCSegmentKind2d::Arc))
+                {
+                    return {};
+                }
+            }
+
+            const bool outerIsCcw = SignedRingArea(outerRing, epsilon) > 0.0;
+            std::vector<double> effectiveDistances;
+            effectiveDistances.reserve(perSideDistances.size());
+            const double direction = outerIsCcw ? -1.0 : 1.0;
+            for (const double distance : perSideDistances)
+            {
+                effectiveDistances.push_back(direction * distance);
+            }
+
+            const SCPolyline2d offsetOuter = outerRing.HasNonLineSegments()
+                ? OffsetSegmentPolylinePerSide(outerRing, effectiveDistances, options, epsilon)
+                : OffsetLinePolylinePerSide(outerRing, effectiveDistances, options, epsilon);
+            if (!offsetOuter.IsValid(epsilon) || !offsetOuter.IsClosed())
+            {
+                return {};
+            }
+
+            const SCPolygon2d direct = AssembleOffsetPolygon(offsetOuter, {}, polygon, epsilon);
+            if (direct.IsValid(epsilon))
+            {
+                return direct;
+            }
+            if (outerRing.HasNonLineSegments() || !HasSelfIntersection(offsetOuter, epsilon))
+            {
+                return {};
+            }
+
+            SCMultiPolyline2d offsetLines;
+            offsetLines.Add(offsetOuter);
+            SCPolygonBuildOptions2d buildOptions;
+            buildOptions.autoClose = false;
+            buildOptions.autoExtend = false;
+            buildOptions.allowFakeEdges = false;
+            buildOptions.removeBranches = false;
+            const SCPolygonBuildResult2d rebuilt = BuildMultiPolygonByLinesWithDiagnostics(
+                offsetLines, epsilon, buildOptions);
+            if (rebuilt.diagnostics.danglingEndpointCount != 0 || rebuilt.usedAutoClose ||
+                rebuilt.usedAutoExtend || rebuilt.usedBranchCleanup || rebuilt.polygons.Size() != 1)
+            {
+                return {};
+            }
+
+            const SCPolygon2d& rebuiltPolygon = rebuilt.polygons[0];
+            if (!rebuiltPolygon.IsValid(epsilon))
+            {
+                return {};
+            }
+            std::vector<SCPolyline2d> generatedHoles;
+            generatedHoles.reserve(rebuiltPolygon.HoleCount());
+            for (std::size_t i = 0; i < rebuiltPolygon.HoleCount(); ++i)
+            {
+                generatedHoles.push_back(rebuiltPolygon.HoleAt(i));
+            }
+            return AssembleOffsetPolygon(rebuiltPolygon.OuterRing(), std::move(generatedHoles), polygon, epsilon);
+        }
+    }  // namespace
+
     static SCPolygon2d OffsetPolygonImpl(const SCPolygon2d& polygon,
                                          double distance,
                                          SCOffsetOptions2d options,
@@ -982,6 +1461,21 @@ namespace Geometry
     SCPolygon2d Offset(const SCPolygon2d& polygon, double distance, SCOffsetOptions2d options, double epsilon)
     {
         return OffsetPolygonImpl(polygon, distance, options, epsilon, false);
+    }
+
+    SCPolygon2d Offset(const SCPolygon2d& polygon,
+                       std::span<const double> perSideDistances,
+                       SCOffsetOptions2d options)
+    {
+        return Offset(polygon, perSideDistances, options, Geometry::kDefaultEpsilon);
+    }
+
+    SCPolygon2d Offset(const SCPolygon2d& polygon,
+                       std::span<const double> perSideDistances,
+                       SCOffsetOptions2d options,
+                       double epsilon)
+    {
+        return OffsetPolygonPerSideImpl(polygon, perSideDistances, options, epsilon);
     }
 
     static SCPolygon2d OffsetPolygonImpl(const SCPolygon2d& polygon,

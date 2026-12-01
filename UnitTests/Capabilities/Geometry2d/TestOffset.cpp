@@ -1,5 +1,9 @@
 #include <gtest/gtest.h>
+#include <array>
 #include <cmath>
+#include <limits>
+#include <memory>
+#include <numbers>
 #include <utility>
 #include <vector>
 
@@ -350,4 +354,219 @@ TEST(OffsetTest, RotatedInwardOffsetBeyondWidthDoesNotReappear)
             EXPECT_NEAR(survivor.Area(eps) / (scale * scale), 24.0, 1e-5);
         }
     }
+}
+
+
+TEST(OffsetTest, PerSideOffsetAcceptsVectorAndPreservesUniformSemantics)
+{
+    const SCPolygon2d source(SCPolyline2d(
+        {{0.0, 0.0}, {4.0, 0.0}, {4.0, 3.0}, {0.0, 3.0}}, SCPolylineClosure::Closed));
+    const std::vector<double> distances{1.0, 1.0, 1.0, 1.0};
+    const SCPolygon2d perSide = Offset(source, distances);
+    const SCPolygon2d uniform = Offset(source, 1.0);
+    ASSERT_TRUE(perSide.IsValid());
+    ASSERT_TRUE(uniform.IsValid());
+    EXPECT_NEAR(perSide.Area(), uniform.Area(), 1e-9);
+    EXPECT_NEAR(perSide.OuterRing().VertexAt(0).x, -1.0, 1e-9);
+    EXPECT_NEAR(perSide.OuterRing().VertexAt(0).y, -1.0, 1e-9);
+    EXPECT_NEAR(perSide.OuterRing().VertexAt(2).x, 5.0, 1e-9);
+    EXPECT_NEAR(perSide.OuterRing().VertexAt(2).y, 4.0, 1e-9);
+
+    const std::array<double, 4> arrayDistances{0.0, 0.5, 0.0, 0.0};
+    const SCPolygon2d arrayResult = Offset(source, std::span<const double>(arrayDistances));
+    ASSERT_TRUE(arrayResult.IsValid());
+    EXPECT_NEAR(arrayResult.OuterRing().VertexAt(1).x, 4.5, 1e-9);
+    EXPECT_NEAR(arrayResult.OuterRing().VertexAt(1).y, 0.0, 1e-9);
+}
+
+TEST(OffsetTest, PerSideOffsetRejectsInvalidInputsAndKeepsSourceHole)
+{
+    constexpr double epsilon = 1e-9;
+    const SCPolyline2d outer({{0.0, 0.0}, {8.0, 0.0}, {8.0, 8.0}, {0.0, 8.0}},
+                             SCPolylineClosure::Closed);
+    const SCPoint2d holeCenter{3.0, 3.0};
+    const double halfTurn = std::numbers::pi_v<double>;
+    std::vector<std::shared_ptr<Geometry::ISCSegment2d>> holeSegments;
+    holeSegments.push_back(std::make_shared<SCArcSegment2d>(holeCenter, 1.0, 0.0, -halfTurn));
+    holeSegments.push_back(std::make_shared<SCArcSegment2d>(holeCenter, 1.0, halfTurn, -halfTurn));
+    const SCPolyline2d hole(std::move(holeSegments), SCPolylineClosure::Closed);
+    const SCPolygon2d source(outer, {hole});
+    ASSERT_TRUE(source.IsValid(epsilon));
+    const std::vector<double> zeroDistances(4, 0.0);
+    const SCPolygon2d unchanged = Offset(source, zeroDistances, {}, epsilon);
+    ASSERT_TRUE(unchanged.IsValid(epsilon));
+    ASSERT_EQ(unchanged.HoleCount(), 1U);
+    EXPECT_NEAR(unchanged.HoleAt(0).Length(epsilon), hole.Length(epsilon), 1e-12);
+    ASSERT_EQ(unchanged.HoleAt(0).SegmentCount(), 2U);
+    for (std::size_t i = 0; i < unchanged.HoleAt(0).SegmentCount(); ++i)
+    {
+        const auto segment = unchanged.HoleAt(0).SegmentAt(i);
+        ASSERT_EQ(segment->Kind(), Geometry::SCSegmentKind2d::Arc);
+        const auto& arc = static_cast<const SCArcSegment2d&>(*segment);
+        EXPECT_TRUE(arc.center.AlmostEquals(holeCenter, epsilon));
+        EXPECT_DOUBLE_EQ(arc.radius, 1.0);
+        EXPECT_DOUBLE_EQ(arc.startAngle, i == 0 ? 0.0 : halfTurn);
+        EXPECT_DOUBLE_EQ(arc.sweepAngle, -halfTurn);
+    }
+
+    const std::vector<double> shortDistances{1.0, 1.0, 1.0};
+    const std::vector<double> longDistances{1.0, 1.0, 1.0, 1.0, 1.0};
+    const std::vector<double> nanDistances{
+        0.0, std::numeric_limits<double>::quiet_NaN(), 0.0, 0.0};
+    const std::vector<double> positiveInfinityDistances{
+        0.0, std::numeric_limits<double>::infinity(), 0.0, 0.0};
+    const std::vector<double> negativeInfinityDistances{
+        0.0, -std::numeric_limits<double>::infinity(), 0.0, 0.0};
+    EXPECT_FALSE(Offset(source, shortDistances, {}, epsilon).IsValid(epsilon));
+    EXPECT_FALSE(Offset(source, longDistances, {}, epsilon).IsValid(epsilon));
+    EXPECT_FALSE(Offset(source, std::span<const double>{}, {}, epsilon).IsValid(epsilon));
+    EXPECT_FALSE(Offset(source, nanDistances, {}, epsilon).IsValid(epsilon));
+    EXPECT_FALSE(Offset(source, positiveInfinityDistances, {}, epsilon).IsValid(epsilon));
+    EXPECT_FALSE(Offset(source, negativeInfinityDistances, {}, epsilon).IsValid(epsilon));
+    EXPECT_FALSE(Offset(source, zeroDistances, {}, 0.0).IsValid());
+    EXPECT_FALSE(Offset(source, zeroDistances,
+                        {std::numeric_limits<double>::quiet_NaN()}, epsilon).IsValid(epsilon));
+    EXPECT_FALSE(Offset(source, zeroDistances,
+                        {std::numeric_limits<double>::infinity()}, epsilon).IsValid(epsilon));
+
+    const std::vector<double> tooFar{0.0, -4.0, 0.0, 0.0};
+    EXPECT_FALSE(Offset(source, tooFar, {}, epsilon).IsValid(epsilon));
+
+    const std::vector<double> nonZeroDistances(4, 1.0);
+    const SCPolygon2d normalizedMiter = Offset(source, nonZeroDistances, {0.0}, epsilon);
+    const SCPolygon2d explicitUnitMiter = Offset(source, nonZeroDistances, {1.0}, epsilon);
+    ASSERT_TRUE(normalizedMiter.IsValid(epsilon));
+    ASSERT_TRUE(explicitUnitMiter.IsValid(epsilon));
+    EXPECT_NEAR(normalizedMiter.Area(epsilon), explicitUnitMiter.Area(epsilon), 1e-12);
+
+    const SCPolygon2d invalidOuter(SCPolyline2d(
+        {{0.0, 0.0}, {1.0, 0.0}, {0.0, 1.0}}, SCPolylineClosure::Open));
+    EXPECT_FALSE(Offset(invalidOuter, std::vector<double>{1.0, 1.0, 1.0}, {}, epsilon).IsValid(epsilon));
+}
+
+TEST(OffsetTest, PerSideOffsetUsesPublicSignIndependentOfRingOrientation)
+{
+    const SCPolygon2d ccw(SCPolyline2d(
+        {{0.0, 0.0}, {4.0, 0.0}, {4.0, 4.0}, {0.0, 4.0}}, SCPolylineClosure::Closed));
+    const SCPolygon2d cw(SCPolyline2d(
+        {{0.0, 0.0}, {0.0, 4.0}, {4.0, 4.0}, {4.0, 0.0}}, SCPolylineClosure::Closed));
+    const std::vector<double> ccwDistances(4, 0.5);
+    const std::vector<double> cwDistances(4, 0.5);
+    const SCPolygon2d expandedCcw = Offset(ccw, ccwDistances);
+    const SCPolygon2d expandedCw = Offset(cw, cwDistances);
+    ASSERT_TRUE(expandedCcw.IsValid());
+    ASSERT_TRUE(expandedCw.IsValid());
+    EXPECT_NEAR(expandedCcw.Area(), expandedCw.Area(), 1e-9);
+    EXPECT_NEAR(expandedCcw.Area(), 25.0, 1e-9);
+}
+
+TEST(OffsetTest, PerSideOffsetPreservesArcsAndLimitsMixedJoin)
+{
+    constexpr double epsilon = 1e-9;
+    const double radius = std::sqrt(50.0);
+    std::vector<std::shared_ptr<Geometry::ISCSegment2d>> segments;
+    segments.push_back(std::make_shared<SCLineSegment2d>(SCPoint2d{0.0, 0.0}, SCPoint2d{10.0, 0.0}));
+    segments.push_back(std::make_shared<SCArcSegment2d>(
+        SCPoint2d{15.0, 5.0}, radius, -3.0 * std::numbers::pi_v<double> / 4.0,
+        std::numbers::pi_v<double> / 2.0));
+    segments.push_back(std::make_shared<SCLineSegment2d>(SCPoint2d{20.0, 0.0}, SCPoint2d{20.0, 20.0}));
+    segments.push_back(std::make_shared<SCLineSegment2d>(SCPoint2d{20.0, 20.0}, SCPoint2d{0.0, 20.0}));
+    segments.push_back(std::make_shared<SCLineSegment2d>(SCPoint2d{0.0, 20.0}, SCPoint2d{0.0, 0.0}));
+    const SCPolygon2d source(SCPolyline2d(std::move(segments), SCPolylineClosure::Closed));
+    ASSERT_TRUE(source.IsValid(epsilon));
+
+    const std::vector<double> successDistances{0.0, 1.0, 0.0, 0.0, 0.0};
+    const SCPolygon2d shifted = Offset(source, successDistances, {}, epsilon);
+    ASSERT_TRUE(shifted.IsValid(epsilon));
+    const SCPolyline2d shiftedOuter = shifted.OuterRing();
+    bool foundArc = false;
+    std::size_t arcCount = 0;
+    for (std::size_t i = 0; i < shiftedOuter.SegmentCount(); ++i)
+    {
+        const auto segment = shiftedOuter.SegmentAt(i);
+        if (segment->Kind() == Geometry::SCSegmentKind2d::Arc)
+        {
+            ++arcCount;
+            const auto& arc = static_cast<const SCArcSegment2d&>(*segment);
+            EXPECT_NEAR(arc.radius, radius + 1.0, 1e-9);
+            foundArc = true;
+        }
+    }
+    EXPECT_TRUE(foundArc);
+    EXPECT_EQ(arcCount, 1U);
+
+    std::vector<double> connectorLengths;
+    for (std::size_t i = 0; i < shiftedOuter.SegmentCount(); ++i)
+    {
+        const auto segment = shiftedOuter.SegmentAt(i);
+        if (segment->Kind() != Geometry::SCSegmentKind2d::Line)
+        {
+            continue;
+        }
+        const auto& line = static_cast<const SCLineSegment2d&>(*segment);
+        const bool isSourceLine =
+            (line.startPoint.AlmostEquals(SCPoint2d{0.0, 0.0}, epsilon) &&
+             line.endPoint.AlmostEquals(SCPoint2d{10.0, 0.0}, epsilon)) ||
+            (line.startPoint.AlmostEquals(SCPoint2d{20.0, 0.0}, epsilon) &&
+             line.endPoint.AlmostEquals(SCPoint2d{20.0, 20.0}, epsilon)) ||
+            (line.startPoint.AlmostEquals(SCPoint2d{20.0, 20.0}, epsilon) &&
+             line.endPoint.AlmostEquals(SCPoint2d{0.0, 20.0}, epsilon)) ||
+            (line.startPoint.AlmostEquals(SCPoint2d{0.0, 20.0}, epsilon) &&
+             line.endPoint.AlmostEquals(SCPoint2d{0.0, 0.0}, epsilon));
+        if (!isSourceLine)
+        {
+            connectorLengths.push_back(line.Length());
+        }
+    }
+    ASSERT_EQ(connectorLengths.size(), 2U);
+    for (const double length : connectorLengths)
+    {
+        EXPECT_NEAR(length, 1.0, 1e-9);
+        EXPECT_LE(length, 4.0 + epsilon);
+    }
+
+    const std::array<SCLineSegment2d, 4> expectedSupports{
+        SCLineSegment2d({0.0, 0.0}, {10.0, 0.0}),
+        SCLineSegment2d({20.0, 0.0}, {20.0, 20.0}),
+        SCLineSegment2d({20.0, 20.0}, {0.0, 20.0}),
+        SCLineSegment2d({0.0, 20.0}, {0.0, 0.0})};
+    for (const SCLineSegment2d& support : expectedSupports)
+    {
+        bool foundSupport = false;
+        for (std::size_t i = 0; i < shiftedOuter.SegmentCount(); ++i)
+        {
+            const auto segment = shiftedOuter.SegmentAt(i);
+            if (segment->Kind() != Geometry::SCSegmentKind2d::Line)
+            {
+                continue;
+            }
+            const auto& line = static_cast<const SCLineSegment2d&>(*segment);
+            if (line.startPoint.AlmostEquals(support.startPoint, epsilon) &&
+                line.endPoint.AlmostEquals(support.endPoint, epsilon))
+            {
+                foundSupport = true;
+                break;
+            }
+        }
+        EXPECT_TRUE(foundSupport);
+    }
+
+    const std::vector<double> failingDistances{4.0, -4.0, 0.0, 0.0, 0.0};
+    EXPECT_FALSE(Offset(source, failingDistances, {1.0}, epsilon).IsValid(epsilon));
+
+    const std::vector<double> invalidArcRadius{0.0, -radius, 0.0, 0.0, 0.0};
+    EXPECT_FALSE(Offset(source, invalidArcRadius, {}, epsilon).IsValid(epsilon));
+}
+
+
+TEST(OffsetTest, PerSideOffsetRejectsSelfIntersectingConcaveResult)
+{
+    constexpr double epsilon = 1e-9;
+    const SCPolygon2d source(SCPolyline2d(
+        {{0.0, 0.0}, {6.0, 0.0}, {6.0, 2.0}, {2.0, 2.0}, {2.0, 6.0}, {0.0, 6.0}},
+        SCPolylineClosure::Closed));
+    ASSERT_TRUE(source.IsValid(epsilon));
+
+    const std::vector<double> distances{-5.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    EXPECT_FALSE(Offset(source, distances, {1.0}, epsilon).IsValid(epsilon));
 }

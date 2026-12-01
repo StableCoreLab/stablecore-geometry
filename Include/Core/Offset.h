@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <optional>
+#include <span>
 #include <vector>
 
 #include "Export/GeometryExport.h"
@@ -74,6 +75,13 @@ namespace Geometry
                                                 SCOffsetOptions2d options = {});
     [[nodiscard]] GEOMETRY_API SCPolygon2d Offset(const SCPolygon2d& polygon,
                                                 double distance,
+                                                SCOffsetOptions2d options,
+                                                double epsilon);
+    [[nodiscard]] GEOMETRY_API SCPolygon2d Offset(const SCPolygon2d& polygon,
+                                                std::span<const double> perSideDistances,
+                                                SCOffsetOptions2d options = {});
+    [[nodiscard]] GEOMETRY_API SCPolygon2d Offset(const SCPolygon2d& polygon,
+                                                std::span<const double> perSideDistances,
                                                 SCOffsetOptions2d options,
                                                 double epsilon);
     [[nodiscard]] GEOMETRY_API SCMultiPolygon2d OffsetToMultiPolygon(const SCPolygon2d& polygon,

@@ -408,3 +408,37 @@ TEST(ShapesPathopsTest, NarrowNotchRepairPreservesCallerScale)
         }
     }
 }
+
+
+TEST(ShapesPathopsTest, StrictBuildRejectsDanglingEdgeCreatedByInitialDeduplication)
+{
+    const SCMultiPolyline2d lines{
+        SCPolyline2d({{0.0, 0.0}, {1.0, 0.0}}, SCPolylineClosure::Open),
+        SCPolyline2d({{0.0, 0.0}, {1.0, 0.0}}, SCPolylineClosure::Open),
+        SCPolyline2d({{0.0, 0.0}, {0.0, 1.0}, {1.0, 1.0}}, SCPolylineClosure::Closed)};
+    Geometry::SCPolygonBuildOptions2d strict;
+    strict.allowFakeEdges = false;
+    strict.removeBranches = false;
+    const auto rejected = Geometry::BuildMultiPolygonByLinesWithDiagnostics(lines, 1e-9, strict);
+    EXPECT_EQ(rejected.diagnostics.danglingEndpointCount, 0U);
+    EXPECT_TRUE(rejected.polygons.IsEmpty());
+
+    const auto repaired = Geometry::BuildMultiPolygonByLinesWithDiagnostics(lines);
+    ASSERT_EQ(repaired.polygons.Size(), 1U);
+    EXPECT_NEAR(repaired.polygons[0].Area(), 0.5, 1e-9);
+}
+
+TEST(ShapesPathopsTest, StrictBuildRejectsDanglingChainCreatedByPostSplitDeduplication)
+{
+    const SCMultiPolyline2d lines{
+        SCPolyline2d({{0.0, 0.0}, {4.0, 0.0}}, SCPolylineClosure::Open),
+        SCPolyline2d({{2.0, 0.0}, {6.0, 0.0}}, SCPolylineClosure::Open),
+        SCPolyline2d({{0.0, 0.0}, {2.0, 0.0}}, SCPolylineClosure::Open),
+        SCPolyline2d({{4.0, 0.0}, {6.0, 0.0}}, SCPolylineClosure::Open)};
+    Geometry::SCPolygonBuildOptions2d strict;
+    strict.allowFakeEdges = false;
+    strict.removeBranches = false;
+    const auto rejected = Geometry::BuildMultiPolygonByLinesWithDiagnostics(lines, 1e-9, strict);
+    EXPECT_EQ(rejected.diagnostics.danglingEndpointCount, 0U);
+    EXPECT_TRUE(rejected.polygons.IsEmpty());
+}
