@@ -34,6 +34,7 @@
 #include "Core/PointOps.h"
 #include "Core/PolygonRelation2d.h"
 #include "Core/PolygonTopology.h"
+#include "Core/PolylineTopology2d.h"
 #include "Core/Projection.h"
 #include "Core/Relation.h"
 #include "Core/Results.h"

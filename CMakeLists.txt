@@ -161,6 +161,7 @@ set(SCGEOMETRY_HEADERS
     Core/PointOps.h
     Core/PolygonRelation2d.h
     Core/PolygonTopology.h
+    Core/PolylineTopology2d.h
     Core/Projection.h
     Core/ProjectionResults.h
     Core/Relation.h
@@ -300,6 +301,7 @@ set(SCGEOMETRY_SOURCES
     Core/PointOps.cpp
     Core/Polygon2d.cpp
     Core/PolygonTopology.cpp
+    Core/PolylineTopology2d.cpp
     Core/PolygonRelation2d.cpp
     Core/Projection.cpp
     Core/Projection3d.cpp

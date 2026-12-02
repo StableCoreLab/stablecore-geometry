@@ -1,8 +1,8 @@
 # SCGeometry 补充 FindSharedEdges 等 2D 折线拓扑能力实施文档
 
-**版本**：v1.16  
+**版本**：v1.18  
 **日期**：2026-12-02  
-**状态**：待实施（开发前审查修订）  
+**状态**：已实施（代码审查完成）  
 **依据**：`D:\code\stablecore\Quantity\Docs\设计\SCGeometry补充FindSharedEdges需求.md`  
 **关联**：筏板边坡与变截面交互建模
 
@@ -273,7 +273,7 @@ epsUsed == eps
 ### 6.1 计算步骤
 
 1. 校验 `eps`、查询点和折线。
-2. 对每个段使用本模块内部的 `ProjectPointAndDistance` 私有辅助取得夹取到有限段上的投影点、参数和一阶距离。直线段通过 `std::hypot` 计算方向长度、用缩放后的点积计算参数；弧线段先按调用者的 `eps` 执行 `segment.IsValid(eps)`，再在 `PolylineTopology2d.cpp` 内实现与 `Projection.cpp` 语义一致的非导出私有弧线公式：先检查径向角、`segment.Length(eps)`、`rawParameter` 和参数容差均有限；再实现等价的 `SignedAngleDelta`、`ParameterOnArc` 和标量 `Clamp01` 辅助。正 `sweepAngle` 使用 `SignedAngleDelta(startAngle, angle) / sweepAngle`，负 `sweepAngle` 使用 `-SignedAngleDelta(angle, startAngle) / sweepAngle` 得到 `rawParameter`。夹取时，`rawParameter > 1.0` 按查询点到起点、终点的 `Geometry::Distance` 选择较近端点，否则使用本地 `Clamp01(rawParameter)`；两个端点距离必须有限，否则该候选无效；然后调用 `segment.PointAt(parameter, eps)` 得到投影点。`isOnSegment` 必须沿用现有 epsilon 投影语义，使用 `parameterTolerance = eps / segment.Length(eps)` 和 `revolutionParameter = 2*pi / abs(sweepAngle)`，按 `rawParameter <= 1.0 + parameterTolerance || rawParameter >= revolutionParameter - parameterTolerance` 判断。不得直接调用 `Projection.cpp` 的文件内私有函数，也不新增公共投影 API。弧线候选必须同时满足投影点、参数和距离有限；私有辅助不得使用会因 `distanceSquared` 非有限而直接返回无效结果的门禁，但最终 `Geometry::Distance` 非有限时仍丢弃该候选。
+2. 对每个段使用本模块内部的直线、弧线投影私有辅助取得夹取到有限段上的投影点、参数和一阶距离。直线段通过 `std::hypot` 计算方向长度、用缩放后的点积计算参数；弧线段先按调用者的 `eps` 执行 `segment.IsValid(eps)`，再计算径向角、`rawParameter` 和 `segment.Length(eps)`，并检查相关中间值有限。正 `sweepAngle` 按起始角到查询点角的有向角计算参数，负 `sweepAngle` 按反向有向角计算参数。夹取时，`rawParameter > 1.0` 按查询点到起点、终点的距离选择较近端点，否则将参数限制到 `[0, 1]`；然后调用 `segment.PointAt(parameter, eps)` 得到投影点。投影点、参数和一阶距离必须有限；私有辅助不得使用会因 `distanceSquared` 非有限而直接返回无效结果的门禁。不得直接调用 `Projection.cpp` 的文件内私有函数，也不新增公共投影 API。
 3. 投影点和参数必须有限；不以 `SCSegmentProjection2d::distanceSquared` 作为候选有效性的必要条件。
 4. 使用现有 `Geometry::Distance(queryPoint, projectedPoint)` 计算一阶距离；距离非有限时跳过该候选。
 5. 按距离从小到大更新当前最优结果。
@@ -310,7 +310,7 @@ epsUsed == eps
 2. 检查 `edgeIndex < polyline.SegmentCount()`；越界时返回无效空折线，避免把需求中的“调用方保证”转化为库内未定义行为。
 3. 若折线包含弧线段，返回无效空折线。
 4. 读取目标段并转换为 `SCLineSegment2d`。
-5. 使用与 `HitTestNearestSegment` 相同的 `ProjectPointAndDistance` 私有辅助获取投影点和参数。
+5. 使用与 `HitTestNearestSegment` 相同的直线投影私有辅助获取投影点、参数和一阶距离。
 6. 投影点或参数非有限，或使用 `Geometry::Distance(insertPoint, projectedPoint)` 得到的距离非有限或大于 `eps` 时，返回无效空折线。
 7. 插入点距离目标边起点或终点不大于 `eps` 时返回原折线，不重复插入；只有距离两个端点都大于 `eps` 时才继续重建。
 
@@ -481,7 +481,7 @@ epsUsed == eps
 
 ### 阶段三：最近边查询
 
-1. 实现 `ProjectPointAndDistance` 私有辅助和无最大距离的基础扫描。
+1. 实现直线、弧线投影私有辅助和无最大距离的基础扫描。
 2. 增加最大距离重载和参数校验。
 3. 固定等距情况下的索引裁决。
 
@@ -549,7 +549,7 @@ SCGeometry 不读取 Quantity 的 `DrawObject`、JSON、标高或构件类型字
 - `InsertVertexOnEdge` 不修改原始折线，且开放、闭合折线均保持连续性；
 - 公共 API 的头文件独立包含和安装后消费者检查由工程验收完成；
 - `docs/使用/使用说明.md` 已补充 `maxDistance`、`eps`、闭合折线顶点数、弧线段处理、`edgeIndex` 越界和 `epsUsed` 失败语义等调用注意事项。
-- 动态编译与测试通过后，另行更新本文状态和验收记录。
+- 新增 `PolylineTopology2d` 能力测试已通过；完整能力测试中仅既有 `NurbsNumerics3dTest.FixedLargeCoordinateWorkloadPerformance` 性能阈值失败，该失败不涉及本次新增模块。
 
 
 

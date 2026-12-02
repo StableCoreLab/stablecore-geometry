@@ -25,6 +25,7 @@ set(SCGEOMETRY_CAPABILITY_TEST_SOURCES
     Capabilities/Core/TestPointOps.cpp
     Capabilities/Core/TestPolygonPositiveAreaIntersection.cpp
     Capabilities/Core/TestPolygonTopology.cpp
+    Capabilities/Core/TestPolylineTopology2d.cpp
     Capabilities/Core/TestRelationClassification.cpp
     Capabilities/Core/TestSegmentCodec.cpp
     Capabilities/Core/TestSerialize.cpp
