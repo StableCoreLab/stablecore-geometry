@@ -3,6 +3,7 @@
 #include <cstddef>
 
 #include "Core/GeometryEvidence.h"
+#include "Core/CadGeometryTypes.h"
 #include "Types/Geometry3d/SCBox3.h"
 #include "Types/Geometry3d/SCGeometryTypes3d.h"
 #include "Types/Geometry3d/SCLine3d.h"
@@ -194,6 +195,9 @@ namespace Geometry
     [[deprecated("Use the overload taking SCGeometryTolerance3d")]]
     [[nodiscard]] GEOMETRY_API double Volume(const SCBrepBody& body, double eps);
 
+    [[nodiscard]] GEOMETRY_API SCGeometryCurveBoundsResult3d BoundsWithStatus(
+        const ISCCurve3d& curve, const SCIntervald& parameterRange,
+        const SCCadGeometryTolerance& tolerance = {});
     [[nodiscard]] GEOMETRY_API SCBox3d Bounds(const ISCCurve3d& curve);
     [[nodiscard]] GEOMETRY_API SCBox3d Bounds(const ISCSurface& surface);
     [[nodiscard]] GEOMETRY_API SCBox3d Bounds(const SCCurveOnSurface& curveOnSurface);

@@ -5,6 +5,8 @@
 #include "Geometry.h"
 #include "Support/Fixtures3d.h"
 #include "../../../Source/Detail/NurbsBasis.h"
+#include "../../../Source/Detail/NurbsBezier.h"
+#include "../../../Source/Detail/NurbsBernsteinRoots.h"
 
 using Geometry::Intersect;
 using Geometry::ProjectPointToCurve;
@@ -16,6 +18,116 @@ using Geometry::SCVector3d;
 
 namespace
 {
+    TEST(NurbsNumerics3dTest, BezierRoundoffBudgetScalesWithDegreeAndSubdivisionDepth)
+    {
+        double baseBound = 0.0;
+        double subdividedBound = 0.0;
+        double higherDegreeBound = 0.0;
+        double lowWeightBound = 0.0;
+        ASSERT_TRUE(Geometry::Detail::NurbsBezierRoundoffBound(2, 0, 1.0, 0.5, baseBound));
+        ASSERT_TRUE(Geometry::Detail::NurbsBezierRoundoffBound(2, 8, 1.0, 0.5, subdividedBound));
+        ASSERT_TRUE(Geometry::Detail::NurbsBezierRoundoffBound(4, 0, 1.0, 0.5, higherDegreeBound));
+        ASSERT_TRUE(Geometry::Detail::NurbsBezierRoundoffBound(2, 0, 1.0, 1e-8, lowWeightBound));
+        EXPECT_GT(subdividedBound, baseBound);
+        EXPECT_GT(higherDegreeBound, baseBound);
+        EXPECT_GT(lowWeightBound, baseBound);
+        EXPECT_FALSE(Geometry::Detail::NurbsBezierRoundoffBound(2, 0, 1.0, 1e-12, lowWeightBound));
+        EXPECT_FALSE(Geometry::Detail::NurbsBezierRoundoffBound(
+            100000, 64, 1.0, 0.5, higherDegreeBound));
+    }
+
+    TEST(NurbsNumerics3dTest, NurbsDepthBernsteinCoefficientsEncloseRationalSpanPolynomial)
+    {
+        const SCNurbsCurve3d curve(2, {{0,0,0},{0,0,1},{0,0,0}},
+                                   {0,0,0,1,1,1}, {1,2,1});
+        std::vector<Geometry::Detail::SCOutwardInterval> coefficients;
+        ASSERT_TRUE(Geometry::Detail::NurbsDepthBernsteinCoefficients(
+            curve, 2, {0,0,0}, {0,0,1}, 0.25, coefficients));
+        ASSERT_EQ(coefficients.size(), 3u);
+        const double exactNumeratorCoefficients[]{-0.125, 0.75, -0.125};
+        for (std::size_t index = 0; index < coefficients.size(); ++index)
+        {
+            EXPECT_LE(coefficients[index].lower, exactNumeratorCoefficients[index]);
+            EXPECT_GE(coefficients[index].upper, exactNumeratorCoefficients[index]);
+        }
+
+        std::vector<Geometry::Detail::SCBernsteinRootInterval> roots;
+        ASSERT_TRUE(Geometry::Detail::IsolateSimpleBernsteinRoots(coefficients, 1e-4, 512, 2048, roots));
+        ASSERT_EQ(roots.size(), 2u);
+        const double exactFirstRoot = (7.0 - std::sqrt(35.0)) / 14.0;
+        const double exactSecondRoot = (7.0 + std::sqrt(35.0)) / 14.0;
+        EXPECT_LE(roots[0].lower, exactFirstRoot);
+        EXPECT_GE(roots[0].upper, exactFirstRoot);
+        EXPECT_LE(roots[1].lower, exactSecondRoot);
+        EXPECT_GE(roots[1].upper, exactSecondRoot);
+    }
+
+    TEST(NurbsNumerics3dTest, NurbsDepthBernsteinCoefficientsCoverEveryKnotSpanExtraction)
+    {
+        const SCNurbsCurve3d curve(2, {{0,0,0},{1,2,0},{2,-1,3},{4,0,1}},
+                                   {0,0,0,0.4,1,1,1}, {1,2,0.75,1.5});
+        const SCPoint3d origin{1,-2,0.5};
+        const SCVector3d direction{0.6,0,0.8};
+        constexpr double boundary = 0.7;
+        for (const std::size_t span : {2u, 3u})
+        {
+            std::vector<Geometry::Detail::SCOutwardInterval> intervals;
+            ASSERT_TRUE(Geometry::Detail::NurbsDepthBernsteinCoefficients(
+                curve, span, origin, direction, boundary, intervals));
+            std::vector<Geometry::Detail::HomogeneousNurbsControl> reference;
+            double coordinateScale = 0.0;
+            ASSERT_TRUE(Geometry::Detail::BezierControlsForNurbsSpan(curve, span, reference, coordinateScale));
+            ASSERT_EQ(intervals.size(), reference.size());
+            for (std::size_t index = 0; index < reference.size(); ++index)
+            {
+                const auto& control = reference[index];
+                const double value = (control.x - origin.x / coordinateScale * control.weight) * direction.x +
+                    (control.y - origin.y / coordinateScale * control.weight) * direction.y +
+                    (control.z - origin.z / coordinateScale * control.weight) * direction.z -
+                    boundary / coordinateScale * control.weight;
+                EXPECT_LE(intervals[index].lower, value);
+                EXPECT_GE(intervals[index].upper, value);
+            }
+        }
+    }
+
+    TEST(NurbsNumerics3dTest, BernsteinIsolationCertifiesSeparatedSimpleRoots)
+    {
+        using Geometry::Detail::ExactInterval;
+        using Geometry::Detail::IsolateSimpleBernsteinRoots;
+        std::vector<Geometry::Detail::SCOutwardInterval> coefficients{
+            ExactInterval(0.14), ExactInterval(-0.31), ExactInterval(0.24)};
+        std::vector<Geometry::Detail::SCBernsteinRootInterval> roots;
+        ASSERT_TRUE(IsolateSimpleBernsteinRoots(coefficients, 1e-5, 512, 1024, roots));
+        ASSERT_EQ(roots.size(), 2u);
+        EXPECT_LE(roots[0].lower, 0.2);
+        EXPECT_GE(roots[0].upper, 0.2);
+        EXPECT_LE(roots[1].lower, 0.7);
+        EXPECT_GE(roots[1].upper, 0.7);
+        EXPECT_LT(roots[0].upper, roots[1].lower);
+    }
+
+    TEST(NurbsNumerics3dTest, BernsteinIsolationFailsClosedForTangenciesAndBudgetExhaustion)
+    {
+        using Geometry::Detail::ExactInterval;
+        using Geometry::Detail::IsolateSimpleBernsteinRoots;
+        std::vector<Geometry::Detail::SCBernsteinRootInterval> roots;
+        const std::vector<Geometry::Detail::SCOutwardInterval> tangent{
+            ExactInterval(0.25), ExactInterval(-0.25), ExactInterval(0.25)};
+        EXPECT_FALSE(IsolateSimpleBernsteinRoots(tangent, 1e-5, 128, 64, roots));
+        EXPECT_TRUE(roots.empty());
+
+        const std::vector<Geometry::Detail::SCOutwardInterval> coincident{
+            ExactInterval(0.0), ExactInterval(0.0), ExactInterval(0.0)};
+        EXPECT_FALSE(IsolateSimpleBernsteinRoots(coincident, 1e-5, 128, 64, roots));
+        EXPECT_TRUE(roots.empty());
+
+        const std::vector<Geometry::Detail::SCOutwardInterval> crossing{
+            ExactInterval(-0.5), ExactInterval(0.5)};
+        EXPECT_FALSE(IsolateSimpleBernsteinRoots(crossing, 1e-8, 1, 1, roots));
+        EXPECT_TRUE(roots.empty());
+    }
+
     TEST(NurbsNumerics3dTest, LinearCurvePreservesEndpointAndDerivativeBaseline)
     {
         const SCNurbsCurve3d curve(1, {SCPoint3d{0.0, 0.0, 0.0}, SCPoint3d{2.0, 4.0, -2.0}}, {0.0, 0.0, 1.0, 1.0});
@@ -387,4 +499,55 @@ TEST(NurbsNumerics3dTest, PeriodicDeclarationKeepsFiniteOutOfDomainEvaluationCla
         EXPECT_TRUE(curve.PointAt(-0.25).AlmostEquals({0, 0, 0}, 1e-12));
         EXPECT_TRUE(curve.PointAt(1.25).AlmostEquals({1, 0, 0}, 1e-12));
     }
+}
+
+TEST(NurbsNumerics3dTest, CadParameterNormalizationRequiresPeriodicContract)
+{
+    using namespace Geometry;
+    const SCNurbsCurve3d ordinary(1, {{0,0,0},{1,0,0}}, {0,0,1,1});
+    const auto inside=ordinary.NormalizeParameter(0.25);
+    ASSERT_EQ(inside.state,SCGeometryOperationState::HasResult);
+    EXPECT_DOUBLE_EQ(inside.payload.parameter,0.25);
+    EXPECT_FALSE(inside.payload.wrapped);
+    const auto outside=ordinary.NormalizeParameter(1.25);
+    EXPECT_EQ(outside.state,SCGeometryOperationState::InvalidInput);
+    EXPECT_TRUE(HasGeometryFailureReason(outside.evidence.reasons,SCGeometryFailureReason::InvalidParameterRange));
+
+    const SCNurbsCurve3d declaredButOpen(1, {{0,0,0},{1,0,0}}, {0,0,1,1}, true);
+    const auto contract=declaredButOpen.ValidatePeriodicContract();
+    ASSERT_EQ(contract.state,SCGeometryOperationState::HasResult);
+    ASSERT_TRUE(contract.payloadValid);
+    EXPECT_FALSE(contract.payload.valid);
+    const auto rejected=declaredButOpen.NormalizeParameter(1.0);
+    EXPECT_EQ(rejected.state,SCGeometryOperationState::InvalidInput);
+    EXPECT_FALSE(rejected.payloadValid);
+    EXPECT_TRUE(HasGeometryFailureReason(rejected.evidence.reasons,SCGeometryFailureReason::PeriodicContractInvalid));
+    EXPECT_TRUE(declaredButOpen.Evaluate(1.5,0).IsValid());
+}
+
+
+TEST(NurbsNumerics3dTest, PeriodicContractRequiresCyclicKnotsAndControlData)
+{
+    const SCNurbsCurve3d validPeriodic(
+        3,
+        {{1,0,0},{0,1,0},{-1,0,0},{0,-1,0},{1,0,0},{0,1,0},{-1,0,0}},
+        {-3,-2,-1,0,1,2,3,4,5,6,7},
+        true);
+    const auto validResult = validPeriodic.ValidatePeriodicContract();
+    ASSERT_EQ(validResult.state, Geometry::SCGeometryOperationState::HasResult);
+    ASSERT_TRUE(validResult.payloadValid);
+    EXPECT_TRUE(validResult.payload.valid);
+
+    const SCNurbsCurve3d badCyclicControls(
+        3,
+        {{1,0,0},{0,1,0},{-1,0,0},{0,-1,0},{2,0,0},{0,1,0},{-1,0,0}},
+        {-3,-2,-1,0,1,2,3,4,5,6,7},
+        true);
+    const auto invalidResult = badCyclicControls.ValidatePeriodicContract();
+    ASSERT_EQ(invalidResult.state, Geometry::SCGeometryOperationState::HasResult);
+    ASSERT_TRUE(invalidResult.payloadValid);
+    EXPECT_FALSE(invalidResult.payload.valid);
+    EXPECT_EQ(invalidResult.payload.location.controlPointIndex, 0u);
+    EXPECT_TRUE(Geometry::HasGeometryFailureReason(invalidResult.evidence.reasons,
+                                         Geometry::SCGeometryFailureReason::PeriodicContractInvalid));
 }

@@ -1,15 +1,21 @@
 #pragma once
 
 #include "Export/GeometryExport.h"
+#include "Core/CadGeometryTypes.h"
+#include "Types/Geometry3d/SCArcSegment3d.h"
+#include "Types/Geometry3d/SCTransform3d.h"
 #include <cstddef>
 #include "Types/Geometry3d/SCGeometryTypes3d.h"
 #include "Geometry2d/SCPolygon2d.h"
+#include "Geometry2d/SCArcSegment2d.h"
 #include "Geometry2d/SCPolyline2d.h"
 #include "Support/Epsilon.h"
 
 namespace Geometry
 {
     class SCBrepBody;
+    class SCAffineConic3d;
+    class SCNurbsCurve3d;
     class PolyhedronBody;
     class TriangleMesh;
     struct SCPolyhedronSection3d;
@@ -97,6 +103,25 @@ namespace Geometry
         SCSectionValidationIssue3d issue{SCSectionValidationIssue3d::None};
         std::size_t elementIndex{0};
     };
+
+    [[nodiscard]] GEOMETRY_API SCCadGeometryValidationResult ValidateCadGeometry(
+        const SCPoint2d&, const SCCadGeometryTolerance&);
+    [[nodiscard]] GEOMETRY_API SCCadGeometryValidationResult ValidateCadGeometry(
+        const SCVector2d&, const SCCadGeometryTolerance&);
+    [[nodiscard]] GEOMETRY_API SCCadGeometryValidationResult ValidateCadGeometry(
+        const SCArcSegment2d&, const SCCadGeometryTolerance&);
+    [[nodiscard]] GEOMETRY_API SCCadGeometryValidationResult ValidateCadGeometry(
+        const SCPoint3d&, const SCCadGeometryTolerance&);
+    [[nodiscard]] GEOMETRY_API SCCadGeometryValidationResult ValidateCadGeometry(
+        const SCVector3d&, const SCCadGeometryTolerance&);
+    [[nodiscard]] GEOMETRY_API SCCadGeometryValidationResult ValidateCadGeometry(
+        const SCTransform3d&, const SCCadGeometryTolerance&);
+    [[nodiscard]] GEOMETRY_API SCCadGeometryValidationResult ValidateCadGeometry(
+        const SCArcSegment3d&, const SCCadGeometryTolerance&);
+    [[nodiscard]] GEOMETRY_API SCCadGeometryValidationResult ValidateCadGeometry(
+        const SCAffineConic3d&, const SCCadGeometryTolerance&);
+    [[nodiscard]] GEOMETRY_API SCCadGeometryValidationResult ValidateCadGeometry(
+        const SCNurbsCurve3d&, const SCCadGeometryTolerance&);
 
     [[nodiscard]] GEOMETRY_API bool HasSelfIntersection(const SCPolyline2d& ring, double eps = Geometry::kDefaultEpsilon);
     [[nodiscard]] GEOMETRY_API SCPolygonValidation2d Validate(const SCPolyline2d& ring,

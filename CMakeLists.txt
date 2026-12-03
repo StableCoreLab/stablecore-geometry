@@ -140,6 +140,8 @@ set(SCGEOMETRY_HEADERS
     Core/AxisOps.h
     Core/BodyBoolean.h
     Core/Boolean.h
+    Core/CadGeometry.h
+    Core/CadGeometryTypes.h
     Core/Editing.h
     Core/Geometry2dResults.h
     Core/Geometry3dResults.h
@@ -201,6 +203,9 @@ set(SCGEOMETRY_HEADERS
     Geometry3d/SCBoxTree3d.h
     Geometry3d/SCCurveOnSurface.h
     Geometry3d/SCLineCurve3d.h
+    Geometry3d/SCCadCurve3d.h
+    Geometry3d/SCAffineConic3d.h
+    Geometry3d/SCTransformedCurve3d.h
     Geometry3d/SCNurbsCurve3d.h
     Geometry3d/SCNurbsSurface.h
     Geometry3d/SCOffsetSurface.h
@@ -236,6 +241,8 @@ set(SCGEOMETRY_HEADERS
     Types/Geometry3d/SCTriangle3d.h
     Types/Geometry3d/SCVector3.h
     Types/SCGeometryScalar.h
+    Types/SCGeometryEvidence.h
+    Types/Geometry3d/CadGeometryTypes3d.h
     Types/SCVecStorageOps.h
 )
 list(TRANSFORM SCGEOMETRY_HEADERS PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/Include/")
@@ -258,6 +265,10 @@ set(SCGEOMETRY_INTERNAL_HEADERS
     Core/Detail/SurfaceProjectionSolver.h
     Core/Detail/TriangulateContours2d.h
     Detail/AffinePlaneGeometry.h
+    Detail/AffineConicNumerics.h
+    Detail/NurbsBezier.h
+    Detail/NurbsBernsteinRoots.h
+    Detail/TransformNumerics.h
     Detail/ArrangementVertices2d.h
     Detail/BoxTreeCore.h
     Detail/DirectedEdgeFans2d.h
@@ -283,6 +294,7 @@ set(SCGEOMETRY_SOURCES
     Core/ArcConstruction2d.cpp
     Core/AxisOps.cpp
     Core/BodyBoolean.cpp
+    Core/CadGeometry.cpp
     Core/Boolean.cpp
     Core/Editing.cpp
     Core/GeometryEvidence3d.cpp
@@ -338,6 +350,9 @@ set(SCGEOMETRY_SOURCES
     Geometry2d/SCEllipse2d.cpp
     Geometry2d/SCRectangle2d.cpp
     Geometry3d/PlaneSurface.cpp
+    Geometry3d/SCCadCurve3d.cpp
+    Geometry3d/SCAffineConic3d.cpp
+    Geometry3d/SCTransformedCurve3d.cpp
     Geometry3d/SCCurveOnSurface.cpp
     Geometry3d/SCNurbsCurve3d.cpp
     Geometry3d/SCNurbsSurface.cpp

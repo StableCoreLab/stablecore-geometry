@@ -1,9 +1,11 @@
 #include "Core/Measure.h"
 #include "Support/StableNumerics.h"
+#include "../Detail/NurbsBezier.h"
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <numbers>
 #include <vector>
 
 #include "Core/MeshConversion.h"
@@ -20,6 +22,10 @@
 #include "Detail/BrepFaceRegion.h"
 #include "Detail/CurveOnSurfaceNumerics.h"
 #include "Geometry3d/SCLineCurve3d.h"
+#include "Geometry3d/SCCadCurve3d.h"
+#include "Geometry3d/SCAffineConic3d.h"
+#include "Geometry3d/SCTransformedCurve3d.h"
+#include "Geometry3d/SCNurbsCurve3d.h"
 #include "Geometry3d/SCNurbsSurface.h"
 #include "Geometry3d/SCPlaneSurface.h"
 #include "Core/ShapeOps.h"
@@ -870,9 +876,310 @@ namespace Geometry
         return Volume(body, SCGeometryTolerance3d{eps, eps, eps, eps});
     }
 
+    namespace
+    {
+        SCGeometryCurveBoundsResult3d TransformedCurveBoundsWithStatus(
+            const SCTransformedCurve3d& curve, const SCIntervald& range,
+            const SCCadGeometryTolerance& tolerance)
+        {
+            SCGeometryCurveBoundsResult3d result{};
+            if (!tolerance.IsValid() || !curve.SourceCurve())
+            {
+                result.evidence.reasons = SCGeometryFailureReason::InvalidInput;
+                return result;
+            }
+            if (!range.IsValid() || range.min < curve.ParameterRange().min ||
+                range.max > curve.ParameterRange().max)
+            {
+                result.evidence.reasons = SCGeometryFailureReason::InvalidParameterRange;
+                return result;
+            }
+            result = Geometry::BoundsWithStatus(*curve.SourceCurve(), range, tolerance);
+            if (result.state != SCGeometryOperationState::HasResult || !result.payloadValid ||
+                !result.payload.coverageProven)
+                return result;
+
+            const SCBox3d sourceBox = result.payload.box;
+            if (!sourceBox.IsValid())
+            {
+                result.state = SCGeometryOperationState::Unknown;
+                result.payloadValid = false;
+                result.evidence.reasons = SCGeometryFailureReason::NoProof;
+                return result;
+            }
+            const SCPoint3d minimum = sourceBox.MinPoint();
+            const SCPoint3d maximum = sourceBox.MaxPoint();
+            SCBox3d transformedBox{};
+            double arithmeticScale = 1.0;
+            const auto& matrix = curve.Transform().linear;
+            const auto& translation = curve.Transform().translation;
+            for (int corner = 0; corner < 8; ++corner)
+            {
+                const SCPoint3d point{(corner & 1) ? maximum.x : minimum.x,
+                                      (corner & 2) ? maximum.y : minimum.y,
+                                      (corner & 4) ? maximum.z : minimum.z};
+                const double rowScales[]{
+                    std::abs(matrix.m00 * point.x) + std::abs(matrix.m01 * point.y) +
+                        std::abs(matrix.m02 * point.z) + std::abs(translation.x),
+                    std::abs(matrix.m10 * point.x) + std::abs(matrix.m11 * point.y) +
+                        std::abs(matrix.m12 * point.z) + std::abs(translation.y),
+                    std::abs(matrix.m20 * point.x) + std::abs(matrix.m21 * point.y) +
+                        std::abs(matrix.m22 * point.z) + std::abs(translation.z)};
+                for (double rowScale : rowScales)
+                {
+                    if (!std::isfinite(rowScale))
+                    {
+                        result.state = SCGeometryOperationState::Unknown;
+                        result.payloadValid = false;
+                        result.evidence.reasons = SCGeometryFailureReason::Unrepresentable;
+                        return result;
+                    }
+                    arithmeticScale = std::max(arithmeticScale, rowScale);
+                }
+                const SCPoint3d transformedPoint = curve.Transform().Apply(point);
+                if (!transformedPoint.IsValid())
+                {
+                    result.state = SCGeometryOperationState::Unknown;
+                    result.payloadValid = false;
+                    result.evidence.reasons = SCGeometryFailureReason::Unrepresentable;
+                    return result;
+                }
+                transformedBox.ExpandToInclude(transformedPoint);
+            }
+            if (!transformedBox.IsValid())
+            {
+                result.state = SCGeometryOperationState::Unknown;
+                result.payloadValid = false;
+                result.evidence.reasons = SCGeometryFailureReason::Unrepresentable;
+                return result;
+            }
+
+            const SCPoint3d lower = transformedBox.MinPoint();
+            const SCPoint3d upper = transformedBox.MaxPoint();
+            const double padding = tolerance.geometry.boxPadding +
+                128.0 * std::numeric_limits<double>::epsilon() * arithmeticScale;
+            if (!std::isfinite(padding))
+            {
+                result.state = SCGeometryOperationState::Unknown;
+                result.payloadValid = false;
+                result.evidence.reasons = SCGeometryFailureReason::Unrepresentable;
+                return result;
+            }
+            const SCPoint3d paddedMinimum{
+                std::nextafter(lower.x - padding, -std::numeric_limits<double>::infinity()),
+                std::nextafter(lower.y - padding, -std::numeric_limits<double>::infinity()),
+                std::nextafter(lower.z - padding, -std::numeric_limits<double>::infinity())};
+            const SCPoint3d paddedMaximum{
+                std::nextafter(upper.x + padding, std::numeric_limits<double>::infinity()),
+                std::nextafter(upper.y + padding, std::numeric_limits<double>::infinity()),
+                std::nextafter(upper.z + padding, std::numeric_limits<double>::infinity())};
+            if (!paddedMinimum.IsValid() || !paddedMaximum.IsValid())
+            {
+                result.state = SCGeometryOperationState::Unknown;
+                result.payloadValid = false;
+                result.evidence.reasons = SCGeometryFailureReason::Unrepresentable;
+                return result;
+            }
+            result.payload.box = SCBox3d::FromMinMax(paddedMinimum, paddedMaximum);
+            result.payload.parameterRange = range;
+            result.payload.quality = SCGeometryResultQuality::Conservative;
+            result.payload.coverageProven = true;
+            result.payload.maxError = 0.0;
+            result.payload.maxErrorValid = true;
+            result.payload.errorProven = true;
+            result.evidence.region = SCGeometryEvidenceState::Verified;
+            result.evidence.reasons = SCGeometryFailureReason::None;
+            return result;
+        }
+    }
+
+    SCGeometryCurveBoundsResult3d BoundsWithStatus(const ISCCurve3d& curve,
+        const SCIntervald& range, const SCCadGeometryTolerance& tolerance)
+    {
+        SCGeometryCurveBoundsResult3d result{};
+        result.evidence.reasons = SCGeometryFailureReason::UnsupportedCurve;
+        if(!tolerance.IsValid())
+        { result.evidence.reasons=SCGeometryFailureReason::InvalidInput;return result; }
+        if(!range.IsValid())
+        { result.evidence.reasons=SCGeometryFailureReason::InvalidParameterRange;return result; }
+        if(range.min<curve.StartParameter()||range.max>curve.EndParameter())
+        { result.evidence.reasons=SCGeometryFailureReason::InvalidParameterRange;return result; }
+        if(!curve.IsValid(tolerance.geometry))
+        {
+            const ISCCurve3d* source=&curve;
+            while(source)
+            {
+                if(const auto* transformed=dynamic_cast<const SCTransformedCurve3d*>(source))source=transformed->SourceCurve();
+                else if(const auto* cad=dynamic_cast<const SCCadCurve3d*>(source))source=cad->SourceCurve();
+                else break;
+            }
+            if(const auto* periodic=dynamic_cast<const SCNurbsCurve3d*>(source);periodic&&periodic->IsPeriodic())
+            {
+                const auto contract=periodic->ValidatePeriodicContract(tolerance);
+                if(contract.state!=SCGeometryOperationState::HasResult||!contract.payloadValid)
+                { result.state=contract.state;result.evidence.reasons=contract.evidence.reasons;return result; }
+                if(!contract.payload.valid)
+                { result.evidence.reasons=SCGeometryFailureReason::PeriodicContractInvalid;return result; }
+            }
+            result.evidence.reasons=SCGeometryFailureReason::InvalidInput;
+            return result;
+        }
+        SCBox3d box{};
+        if (range.min == range.max)
+        {
+            const auto point = curve.PointAt(range.min);
+            if (!point.IsValid()) { result.state=SCGeometryOperationState::Unknown; result.evidence.reasons=SCGeometryFailureReason::Unrepresentable; return result; }
+            box.ExpandToInclude(point);
+        }
+        else if (const auto* line = dynamic_cast<const SCLineCurve3d*>(&curve))
+        {
+            box.ExpandToInclude(line->PointAt(range.min)); box.ExpandToInclude(line->PointAt(range.max));
+            result.payload.quality=SCGeometryResultQuality::Exact;
+        }
+        else if (const auto* conic = dynamic_cast<const SCAffineConic3d*>(&curve))
+        {
+            const auto c=conic->Center();const auto u=conic->AxisU();const auto v=conic->AxisV();
+            const SCVector3d extent{std::hypot(u.x,v.x),std::hypot(u.y,v.y),std::hypot(u.z,v.z)};
+            const SCPoint3d lo{c.x-extent.x,c.y-extent.y,c.z-extent.z};
+            const SCPoint3d hi{c.x+extent.x,c.y+extent.y,c.z+extent.z};
+            if(!lo.IsValid()||!hi.IsValid()){result.state=SCGeometryOperationState::Unknown;result.evidence.reasons=SCGeometryFailureReason::Unrepresentable;return result;}
+            box=SCBox3d::FromMinMax(lo,hi);result.payload.quality=SCGeometryResultQuality::Conservative;
+        }
+        else if (const auto* nurbs = dynamic_cast<const SCNurbsCurve3d*>(&curve))
+        {
+            if(nurbs->IsPeriodic())
+            {
+                const auto contract=nurbs->ValidatePeriodicContract(tolerance);
+                if(contract.state!=SCGeometryOperationState::HasResult||!contract.payloadValid)
+                {result.state=contract.state;result.evidence.reasons=contract.evidence.reasons;return result;}
+                if(!contract.payload.valid){result.evidence.reasons=SCGeometryFailureReason::PeriodicContractInvalid;return result;}
+            }
+            std::vector<double> breaks{range.min};
+            const auto& knots=nurbs->Knots();
+            for(std::size_t i=static_cast<std::size_t>(nurbs->Degree());i<nurbs->ControlPoints().size();++i)
+                if(knots[i]>range.min&&knots[i]<range.max)breaks.push_back(knots[i]);
+            breaks.push_back(range.max);
+            std::sort(breaks.begin(),breaks.end());
+            breaks.erase(std::unique(breaks.begin(),breaks.end()),breaks.end());
+            for(std::size_t interval=1;interval<breaks.size();++interval)
+            {
+                const double first=breaks[interval-1],last=breaks[interval];
+                const double middle=std::midpoint(first,last);
+                std::size_t span=static_cast<std::size_t>(nurbs->Degree());
+                for(;span<nurbs->ControlPoints().size();++span)
+                    if(knots[span]<knots[span+1]&&middle>=knots[span]&&middle<=knots[span+1])break;
+                if(span>=nurbs->ControlPoints().size())
+                { result.state=SCGeometryOperationState::Unknown;result.evidence.reasons=SCGeometryFailureReason::NoProof;return result; }
+                std::vector<Detail::HomogeneousNurbsControl> fullControls,restricted;
+                double coordinateScale=1.0;
+                if(!Detail::BezierControlsForNurbsSpan(*nurbs,span,fullControls,coordinateScale))
+                { result.state=SCGeometryOperationState::Unknown;result.evidence.reasons=SCGeometryFailureReason::NoProof;return result; }
+                const double knotSpan=knots[span+1]-knots[span];
+                if(!Detail::RestrictNurbsBezierControls(fullControls,(first-knots[span])/knotSpan,
+                                                         (last-knots[span])/knotSpan,restricted))
+                { result.state=SCGeometryOperationState::Unknown;result.evidence.reasons=SCGeometryFailureReason::NoProof;return result; }
+                double minimumWeight=1.0;
+                for(const auto& control:restricted)minimumWeight=std::min(minimumWeight,control.weight);
+                double roundoff=0.0;
+                if(!Detail::NurbsBezierRoundoffBound(nurbs->Degree(),0,coordinateScale,minimumWeight,roundoff))
+                { result.state=SCGeometryOperationState::Unknown;result.evidence.reasons=SCGeometryFailureReason::Unrepresentable;return result; }
+                for(const auto& control:restricted)
+                {
+                    SCPoint3d point{};
+                    if(!Detail::NurbsBezierControlPoint(control,coordinateScale,point))
+                    { result.state=SCGeometryOperationState::Unknown;result.evidence.reasons=SCGeometryFailureReason::Unrepresentable;return result; }
+                    const SCPoint3d lo{std::nextafter(point.x-roundoff,-std::numeric_limits<double>::infinity()),
+                                       std::nextafter(point.y-roundoff,-std::numeric_limits<double>::infinity()),
+                                       std::nextafter(point.z-roundoff,-std::numeric_limits<double>::infinity())};
+                    const SCPoint3d hi{std::nextafter(point.x+roundoff,std::numeric_limits<double>::infinity()),
+                                       std::nextafter(point.y+roundoff,std::numeric_limits<double>::infinity()),
+                                       std::nextafter(point.z+roundoff,std::numeric_limits<double>::infinity())};
+                    if(!lo.IsValid()||!hi.IsValid())
+                    { result.state=SCGeometryOperationState::Unknown;result.evidence.reasons=SCGeometryFailureReason::Unrepresentable;return result; }
+                    box.ExpandToInclude(lo);box.ExpandToInclude(hi);
+                }
+            }
+            for(double parameter:breaks)
+            {
+                const auto point=curve.PointAt(parameter);
+                if(!point.IsValid())
+                { result.state=SCGeometryOperationState::Unknown;result.evidence.reasons=SCGeometryFailureReason::Unrepresentable;return result; }
+                box.ExpandToInclude(point);
+            }
+            result.payload.quality=SCGeometryResultQuality::Conservative;
+        }
+        else if (const auto* cad=dynamic_cast<const SCCadCurve3d*>(&curve))
+        {
+            SCArcSegment3d arc{};
+            if(cad->TryGetArcSegment(arc))
+            {
+                const double sourceSpan=cad->ParameterRange().max-cad->ParameterRange().min;
+                const double u0=sourceSpan==0.0?0.0:(range.min-cad->StartParameter())/sourceSpan;
+                const double u1=sourceSpan==0.0?0.0:(range.max-cad->StartParameter())/sourceSpan;
+                const double sweep=arc.signedSweepRad*(u1-u0);
+                const SCVector3d v=Cross(arc.unitNormal,arc.startRadialUnit);
+                const auto pointAt=[&](double u){const double a=arc.signedSweepRad*u;return arc.center+(arc.startRadialUnit*std::cos(a)+v*std::sin(a))*arc.radius;};
+                box.ExpandToInclude(pointAt(u0));box.ExpandToInclude(pointAt(u1));
+                if(std::abs(sweep)>=2.0*std::numbers::pi)
+                {
+                    const SCVector3d extent{arc.radius*std::hypot(arc.startRadialUnit.x,v.x),arc.radius*std::hypot(arc.startRadialUnit.y,v.y),arc.radius*std::hypot(arc.startRadialUnit.z,v.z)};
+                    box=SCBox3d::FromMinMax({arc.center.x-extent.x,arc.center.y-extent.y,arc.center.z-extent.z},{arc.center.x+extent.x,arc.center.y+extent.y,arc.center.z+extent.z});
+                }
+                else
+                {
+                    for(int axis=0;axis<3;++axis){const double r=axis==0?arc.startRadialUnit.x:(axis==1?arc.startRadialUnit.y:arc.startRadialUnit.z);const double q=axis==0?v.x:(axis==1?v.y:v.z);const double critical=std::atan2(q,r);for(double angle:{critical,critical+std::numbers::pi}){double directed=std::remainder(angle,2.0*std::numbers::pi);const double start=arc.signedSweepRad*u0;double delta=std::remainder(directed-start,2.0*std::numbers::pi);if(sweep>=0.0){if(delta<0.0)delta+=2.0*std::numbers::pi;if(delta<=sweep)box.ExpandToInclude(pointAt(u0+delta/arc.signedSweepRad));}else{if(delta>0.0)delta-=2.0*std::numbers::pi;if(delta>=sweep)box.ExpandToInclude(pointAt(u0+delta/arc.signedSweepRad));}}}
+                }
+                result.payload.quality=SCGeometryResultQuality::Conservative;
+            }
+            else if (cad->SourceCurve()) return BoundsWithStatus(*cad->SourceCurve(),range,tolerance);
+        }
+        else if (const auto* transformed = dynamic_cast<const SCTransformedCurve3d*>(&curve))
+        {
+            return TransformedCurveBoundsWithStatus(*transformed, range, tolerance);
+        }
+        if (!box.IsValid())
+        { result.state=SCGeometryOperationState::Unknown;result.evidence.reasons=SCGeometryFailureReason::UnsupportedCurve;return result; }
+        if(result.payload.quality!=SCGeometryResultQuality::Exact)
+        {
+            const auto lo=box.MinPoint();const auto hi=box.MaxPoint();
+            const double scale=std::max({1.0,std::abs(lo.x),std::abs(lo.y),std::abs(lo.z),
+                std::abs(hi.x),std::abs(hi.y),std::abs(hi.z)});
+            const double rounding=128.0*std::numeric_limits<double>::epsilon()*scale;
+            const SCPoint3d outwardMin{std::nextafter(lo.x-rounding,-std::numeric_limits<double>::infinity()),
+                std::nextafter(lo.y-rounding,-std::numeric_limits<double>::infinity()),
+                std::nextafter(lo.z-rounding,-std::numeric_limits<double>::infinity())};
+            const SCPoint3d outwardMax{std::nextafter(hi.x+rounding,std::numeric_limits<double>::infinity()),
+                std::nextafter(hi.y+rounding,std::numeric_limits<double>::infinity()),
+                std::nextafter(hi.z+rounding,std::numeric_limits<double>::infinity())};
+            if(!outwardMin.IsValid()||!outwardMax.IsValid())
+            { result.state=SCGeometryOperationState::Unknown;result.evidence.reasons=SCGeometryFailureReason::Unrepresentable;return result; }
+            box=SCBox3d::FromMinMax(outwardMin,outwardMax);
+        }
+        if(tolerance.geometry.boxPadding>0.0 && result.payload.quality!=SCGeometryResultQuality::Exact)
+        {
+            const auto lo=box.MinPoint();const auto hi=box.MaxPoint();
+            const SCPoint3d paddedMin{std::nextafter(lo.x-tolerance.geometry.boxPadding,-std::numeric_limits<double>::infinity()),std::nextafter(lo.y-tolerance.geometry.boxPadding,-std::numeric_limits<double>::infinity()),std::nextafter(lo.z-tolerance.geometry.boxPadding,-std::numeric_limits<double>::infinity())};
+            const SCPoint3d paddedMax{std::nextafter(hi.x+tolerance.geometry.boxPadding,std::numeric_limits<double>::infinity()),std::nextafter(hi.y+tolerance.geometry.boxPadding,std::numeric_limits<double>::infinity()),std::nextafter(hi.z+tolerance.geometry.boxPadding,std::numeric_limits<double>::infinity())};
+            if(!paddedMin.IsValid()||!paddedMax.IsValid()){result.state=SCGeometryOperationState::Unknown;result.evidence.reasons=SCGeometryFailureReason::Unrepresentable;return result;}
+            box=SCBox3d::FromMinMax(paddedMin,paddedMax);
+        }
+        result.state=SCGeometryOperationState::HasResult;result.payloadValid=true;result.payload.box=box;
+        result.payload.parameterRange=range;result.payload.maxError=0.0;result.payload.maxErrorValid=true;
+        result.payload.errorProven=true;result.payload.coverageProven=true;
+        result.evidence.region=SCGeometryEvidenceState::Verified;result.evidence.reasons=SCGeometryFailureReason::None;
+        return result;
+    }
+
+    SCGeometryCurveBoundsResult3d SCTransformedCurve3d::BoundsWithStatus(
+        const SCCadGeometryTolerance& tolerance) const
+    {
+        return TransformedCurveBoundsWithStatus(*this, ParameterRange(), tolerance);
+    }
+
     SCBox3d Bounds(const ISCCurve3d& curve)
     {
-        return curve.Bounds();
+        const auto result=BoundsWithStatus(curve,curve.ParameterRange());
+        return result.state==SCGeometryOperationState::HasResult&&result.payloadValid?result.payload.box:SCBox3d{};
     }
 
     SCBox3d Bounds(const ISCSurface& surface)
@@ -925,4 +1232,3 @@ namespace Geometry
         return body.Bounds();
     }
 }  // namespace Geometry
-

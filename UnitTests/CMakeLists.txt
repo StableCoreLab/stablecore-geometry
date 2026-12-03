@@ -2,6 +2,8 @@ include(GoogleTest)
 
 set(SCGEOMETRY_CAPABILITY_TEST_SOURCES
     Capabilities/Core/TestCoreAlgorithms.cpp
+    Capabilities/Core/TestCadGeometryBulge.cpp
+    Capabilities/Core/TestCadGeometryValidation.cpp
     Capabilities/Core/TestArcConstruction2d.cpp
     Capabilities/Core/TestIntersection2d.cpp
     Capabilities/Core/TestProjection2d.cpp
@@ -64,6 +66,10 @@ set(SCGEOMETRY_CAPABILITY_TEST_SOURCES
     Capabilities/Geometry2d/TestTopologyIndexing.cpp
     Capabilities/Geometry2d/TestTransformSampling.cpp
     Capabilities/Geometry3d/TestBodyBoolean3d.cpp
+    Capabilities/Geometry3d/TestAffineConic3d.cpp
+    Capabilities/Geometry3d/TestTransformedCurve3d.cpp
+    Capabilities/Geometry3d/TestCurveSampling3d.cpp
+    Capabilities/Geometry3d/TestCurveDepthClipping3d.cpp
     Capabilities/Geometry3d/TestBodyBooleanPolyhedron3d.cpp
     Capabilities/Geometry3d/TestBodyBooleanRotated3d.cpp
     Capabilities/Geometry3d/TestBodyBooleanBrep3d.cpp
@@ -158,7 +164,7 @@ target_link_libraries(${SCGEOMETRY_PUBLIC_HEADERS_COMPILE_TARGET} PRIVATE ${SCGE
 SCGeometryConfigureTarget(${SCGEOMETRY_PUBLIC_HEADERS_COMPILE_TARGET})
 
 # 每个状态 API 头独立成为翻译单元，避免伞头掩盖缺失依赖。
-foreach(SCGEOMETRY_STATUS_HEADER GeometryEvidence Projection Intersection Measure Relation)
+foreach(SCGEOMETRY_STATUS_HEADER GeometryEvidence Projection Intersection Measure Relation CadGeometry CadGeometryTypes Sampling Validation)
     set(SCGEOMETRY_STATUS_HEADER_TARGET "SCGeometryHeader${SCGEOMETRY_STATUS_HEADER}Compile")
     add_library(${SCGEOMETRY_STATUS_HEADER_TARGET} OBJECT
         ${CMAKE_CURRENT_SOURCE_DIR}/Support/EvidencePublicHeaderCompile.cpp)

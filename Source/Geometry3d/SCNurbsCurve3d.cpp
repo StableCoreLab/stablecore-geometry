@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <cstdint>
 
 namespace Geometry
 {
@@ -45,6 +46,180 @@ namespace Geometry
             return eval;
         }
         return Detail::EvaluateValidatedNurbsCurve(*this, parameter, derivativeOrder);
+    }
+
+    SCCadGeometryValidationResult SCNurbsCurve3d::ValidatePeriodicContract(
+        const SCCadGeometryTolerance& tolerance) const
+    {
+        SCCadGeometryValidationResult result{};
+        result.evidence.region = SCGeometryEvidenceState::Verified;
+        if (!tolerance.IsValid())
+        {
+            result.evidence.reasons = SCGeometryFailureReason::InvalidInput;
+            return result;
+        }
+        if (!IsValid(tolerance.geometry))
+        {
+            result.evidence.reasons = SCGeometryFailureReason::InvalidInput;
+            return result;
+        }
+        result.state = SCGeometryOperationState::HasResult;
+        result.payloadValid = true;
+        result.payload.valid = true;
+        result.payload.issue = SCCadGeometryValidationIssue::None;
+        result.evidence.reasons = SCGeometryFailureReason::None;
+        if (!periodic_)
+            return result;
+
+        const SCIntervald range = ParameterRange();
+        const double period = range.max - range.min;
+        if (!range.IsValid() || !std::isfinite(period) || period <= 0.0)
+        {
+            result.payload.valid = false;
+            result.payload.issue = SCCadGeometryValidationIssue::PeriodicContractInvalid;
+            result.evidence.reasons = SCGeometryFailureReason::PeriodicContractInvalid;
+            return result;
+        }
+        const std::size_t controlCount = controlPoints_.size();
+        const std::size_t degree = static_cast<std::size_t>(degree_);
+        if (degree == 0 || controlCount <= degree)
+        {
+            result.payload.valid = false;
+            result.payload.issue = SCCadGeometryValidationIssue::PeriodicContractInvalid;
+            result.evidence.reasons = SCGeometryFailureReason::PeriodicContractInvalid;
+            return result;
+        }
+        const std::size_t cyclicShift = controlCount - degree;
+        for (std::size_t i = 0; i <= degree; ++i)
+        {
+            const std::size_t shifted = i + cyclicShift;
+            if (shifted >= knots_.size() ||
+                std::abs((knots_[shifted] - knots_[i]) - period) > tolerance.geometry.parameterEpsilon)
+            {
+                result.payload.valid = false;
+                result.payload.issue = SCCadGeometryValidationIssue::PeriodicContractInvalid;
+                result.payload.location.knotIndex = i;
+                result.evidence.reasons = SCGeometryFailureReason::PeriodicContractInvalid;
+                return result;
+            }
+        }
+        for (std::size_t i = 0; i < degree; ++i)
+        {
+            const std::size_t shifted = i + cyclicShift;
+            const SCVector3d delta = controlPoints_[shifted] - controlPoints_[i];
+            const double weightScale = std::max({1.0, std::abs(weights_[i]), std::abs(weights_[shifted])});
+            if (!delta.IsValid() || delta.Length() > tolerance.geometry.distanceEpsilon ||
+                std::abs(weights_[shifted] - weights_[i]) > tolerance.relativeSingularValueEpsilon * weightScale)
+            {
+                result.payload.valid = false;
+                result.payload.issue = SCCadGeometryValidationIssue::PeriodicContractInvalid;
+                result.payload.location.controlPointIndex = i;
+                result.evidence.reasons = SCGeometryFailureReason::PeriodicContractInvalid;
+                return result;
+            }
+        }
+
+        const auto first = Evaluate(range.min, std::min(degree_, 2));
+        const auto last = Evaluate(range.max, std::min(degree_, 2));
+        if (!first.IsValid() || !last.IsValid())
+        {
+            result.state = SCGeometryOperationState::Unknown;
+            result.payloadValid = false;
+            result.evidence.reasons = SCGeometryFailureReason::NoProof;
+            return result;
+        }
+        bool matches = first.point.AlmostEquals(last.point, tolerance.geometry.distanceEpsilon);
+        if (degree_ >= 1)
+        {
+            const double scale = std::max({1.0, first.firstDerivative.Length(), last.firstDerivative.Length()});
+            const double derivativeDifference = (first.firstDerivative - last.firstDerivative).Length();
+            matches = matches && std::isfinite(scale) && std::isfinite(derivativeDifference) &&
+                      derivativeDifference <= tolerance.relativeSingularValueEpsilon * scale;
+        }
+        if (degree_ >= 2)
+        {
+            const double scale = std::max({1.0, first.secondDerivative.Length(), last.secondDerivative.Length()});
+            const double derivativeDifference = (first.secondDerivative - last.secondDerivative).Length();
+            matches = matches && std::isfinite(scale) && std::isfinite(derivativeDifference) &&
+                      derivativeDifference <= tolerance.relativeSingularValueEpsilon * scale;
+        }
+        if (!matches)
+        {
+            result.payload.valid = false;
+            result.payload.issue = SCCadGeometryValidationIssue::PeriodicContractInvalid;
+            result.evidence.reasons = SCGeometryFailureReason::PeriodicContractInvalid;
+        }
+        return result;
+    }
+
+    SCNurbsParameterResult SCNurbsCurve3d::NormalizeParameter(
+        double parameter, const SCCadGeometryTolerance& tolerance) const
+    {
+        SCNurbsParameterResult result{};
+        result.evidence.region = SCGeometryEvidenceState::Verified;
+        if (!tolerance.IsValid() || !IsValid(tolerance.geometry) || !std::isfinite(parameter))
+        {
+            result.evidence.reasons = !std::isfinite(parameter) ? SCGeometryFailureReason::NonFinite :
+                SCGeometryFailureReason::InvalidInput;
+            return result;
+        }
+        const SCIntervald range = ParameterRange();
+        if (!periodic_)
+        {
+            if (parameter < range.min || parameter > range.max)
+            {
+                result.evidence.reasons = SCGeometryFailureReason::InvalidParameterRange;
+                return result;
+            }
+            result.state = SCGeometryOperationState::HasResult;
+            result.payloadValid = true;
+            result.payload = {parameter, parameter, false, false};
+            result.evidence.reasons = SCGeometryFailureReason::None;
+            return result;
+        }
+        const auto contract = ValidatePeriodicContract(tolerance);
+        if (contract.state != SCGeometryOperationState::HasResult || !contract.payloadValid)
+        {
+            result.state = contract.state;
+            result.evidence.reasons = contract.evidence.reasons;
+            return result;
+        }
+        if (!contract.payload.valid)
+        {
+            result.evidence.reasons = SCGeometryFailureReason::PeriodicContractInvalid;
+            return result;
+        }
+        const double period = range.max - range.min;
+        if (!std::isfinite(period) || period <= 0.0)
+        {
+            result.evidence.reasons = SCGeometryFailureReason::InvalidParameterRange;
+            return result;
+        }
+        double normalized = parameter;
+        if (parameter == range.max)
+            normalized = range.min;
+        else if (parameter < range.min || parameter > range.max)
+        {
+            const double quotient = (parameter - range.min) / period;
+            if (!std::isfinite(quotient) || std::abs(quotient) > 4503599627370496.0)
+            {
+                result.state = SCGeometryOperationState::Unknown;
+                result.evidence.reasons = SCGeometryFailureReason::Unrepresentable;
+                return result;
+            }
+            double offset = std::fmod(parameter - range.min, period);
+            if (offset < 0.0) offset += period;
+            normalized = range.min + offset;
+            if (normalized >= range.max) normalized = range.min;
+        }
+        result.state = SCGeometryOperationState::HasResult;
+        result.payloadValid = true;
+        result.payload.inputParameter = parameter;
+        result.payload.parameter = normalized;
+        result.payload.wrapped = normalized != parameter;
+        result.payload.canonicalEndpoint = normalized == range.min;
+        result.evidence.reasons = SCGeometryFailureReason::None;
+        return result;
     }
 
     namespace Detail

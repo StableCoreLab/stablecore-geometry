@@ -6,6 +6,7 @@
 #include <initializer_list>
 #include <limits>
 #include <memory>
+#include <numbers>
 #include <utility>
 #include <vector>
 
@@ -17,6 +18,8 @@
 #include "Detail/ParametricSeeds.h"
 #include "Detail/SurfaceProjectionSolver.h"
 #include "Detail/ProjectionCandidates.h"
+#include "../Detail/TransformNumerics.h"
+#include "../Detail/NurbsBezier.h"
 #include "../Detail/PolylineRing2d.h"
 #include "Brep/PolyhedronBody.h"
 #include "Brep/PolyhedronFace3d.h"
@@ -25,6 +28,9 @@
 #include "Brep/SCBrepFace.h"
 #include "Brep/SCBrepVertex.h"
 #include "Geometry3d/SCLineCurve3d.h"
+#include "Geometry3d/SCCadCurve3d.h"
+#include "Geometry3d/SCTransformedCurve3d.h"
+#include "Geometry3d/SCAffineConic3d.h"
 #include "Geometry3d/Detail/SurfaceNumerics.h"
 #include "Geometry3d/SCNurbsCurve3d.h"
 #include "Geometry3d/SCNurbsSurface.h"
@@ -39,6 +45,73 @@ namespace Geometry
     {
         double CandidateDistance(const SCPoint3d& query, const SCPoint3d& candidate)
         { return std::hypot(query.x-candidate.x,query.y-candidate.y,query.z-candidate.z); }
+
+        bool ExactLinearImageExpansion3d(const SCMatrix3d& matrix, const SCVector3d& vector,
+                                         std::array<Detail::TransformExpansion3d, 3>& image)
+        {
+            const double values[3][3] = {{matrix.m00, matrix.m01, matrix.m02},
+                                         {matrix.m10, matrix.m11, matrix.m12},
+                                         {matrix.m20, matrix.m21, matrix.m22}};
+            const double components[3] = {vector.x, vector.y, vector.z};
+            for (const auto& row : values)
+                for (double value : row)
+                    if (!std::isfinite(value)) return false;
+            for (double component : components)
+                if (!std::isfinite(component)) return false;
+            for (int row = 0; row < 3; ++row)
+            {
+                Detail::TransformExpansion3d sum{{0.0}, true};
+                for (int column = 0; column < 3; ++column)
+                {
+                    const auto product = Detail::TransformExpansionMultiply(
+                        {{values[row][column]}, true}, {{components[column]}, true});
+                    sum = Detail::TransformExpansionAdd(std::move(sum), product);
+                    if (!sum.valid) return false;
+                }
+                image[static_cast<std::size_t>(row)] = std::move(sum);
+            }
+            return true;
+        }
+
+        bool ExactLinearTransformPreservesCircle(const SCMatrix3d& matrix,
+                                                  const SCVector3d& axisU,
+                                                  const SCVector3d& axisV)
+        {
+            std::array<Detail::TransformExpansion3d, 3> imageU{};
+            std::array<Detail::TransformExpansion3d, 3> imageV{};
+            if (!ExactLinearImageExpansion3d(matrix, axisU, imageU) ||
+                !ExactLinearImageExpansion3d(matrix, axisV, imageV))
+                return false;
+            const auto dot = [](const auto& first, const auto& second)
+            {
+                Detail::TransformExpansion3d sum{{0.0}, true};
+                for (std::size_t index = 0; index < first.size(); ++index)
+                {
+                    const auto product = Detail::TransformExpansionMultiply(first[index], second[index]);
+                    sum = Detail::TransformExpansionAdd(std::move(sum), product);
+                    if (!sum.valid) return sum;
+                }
+                return sum;
+            };
+            const auto orthogonal = Detail::TransformExpansionSign(dot(imageU, imageV));
+            if (!orthogonal || *orthogonal != 0) return false;
+            const auto normDifference = Detail::TransformExpansionSign(Detail::TransformExpansionAdd(
+                dot(imageU, imageU), Detail::TransformExpansionNegate(dot(imageV, imageV))));
+            if (!normDifference || *normDifference != 0) return false;
+            return Detail::TransformExpansionSign(dot(imageU, imageU)) == std::optional<int>{1};
+        }
+
+        bool ExactLinearImageIsZero(const SCMatrix3d& matrix, const SCVector3d& vector)
+        {
+            std::array<Detail::TransformExpansion3d, 3> image{};
+            if (!ExactLinearImageExpansion3d(matrix, vector, image)) return false;
+            for (const auto& component : image)
+            {
+                const auto sign = Detail::TransformExpansionSign(component);
+                if (!sign || *sign != 0) return false;
+            }
+            return true;
+        }
 
         struct PlaneProjectionBasis
         {
@@ -98,84 +171,10 @@ namespace Geometry
             }
         }
 
-        struct HomogeneousCurvePoint
-        {
-            double x{0.0};
-            double y{0.0};
-            double z{0.0};
-            double weight{0.0};
-        };
-
-        HomogeneousCurvePoint Interpolate(const HomogeneousCurvePoint& first,
-                                          const HomogeneousCurvePoint& second,
-                                          double parameter)
-        {
-            return {first.x + (second.x - first.x) * parameter,
-                    first.y + (second.y - first.y) * parameter,
-                    first.z + (second.z - first.z) * parameter,
-                    first.weight + (second.weight - first.weight) * parameter};
-        }
-
-        bool BezierControlsForNurbsSpan(const SCNurbsCurve3d& curve,
-                                        std::size_t span,
-                                        std::vector<HomogeneousCurvePoint>& controls,
-                                        double& coordinateScale)
-        {
-            const std::size_t degree = static_cast<std::size_t>(curve.Degree());
-            const auto& knots = curve.Knots();
-            const auto& points = curve.ControlPoints();
-            const auto& weights = curve.Weights();
-            double weightScale = 0.0;
-            coordinateScale = 1.0;
-            for (std::size_t j = 0; j <= degree; ++j)
-            {
-                const std::size_t index = span - degree + j;
-                weightScale = std::max(weightScale, weights[index]);
-                coordinateScale = std::max({coordinateScale, std::abs(points[index].x),
-                                            std::abs(points[index].y), std::abs(points[index].z)});
-            }
-
-            std::vector<HomogeneousCurvePoint> active(degree + 1);
-            for (std::size_t j = 0; j <= degree; ++j)
-            {
-                const std::size_t index = span - degree + j;
-                const double weight = weights[index] / weightScale;
-                if (weight < 64.0 * std::numeric_limits<double>::epsilon())
-                {
-                    return false;
-                }
-                active[j] = {points[index].x / coordinateScale * weight,
-                             points[index].y / coordinateScale * weight,
-                             points[index].z / coordinateScale * weight, weight};
-            }
-
-            controls.resize(degree + 1);
-            for (std::size_t control = 0; control <= degree; ++control)
-            {
-                auto work = active;
-                for (std::size_t level = 1; level <= degree; ++level)
-                {
-                    const double argument = level <= degree - control ? knots[span] : knots[span + 1];
-                    for (std::size_t j = degree; j >= level; --j)
-                    {
-                        const std::size_t index = span - degree + j;
-                        const double denominator = knots[index + degree - level + 1] - knots[index];
-                        if (!(denominator > 0.0) || !std::isfinite(denominator))
-                        {
-                            return false;
-                        }
-                        const double fraction = (argument - knots[index]) / denominator;
-                        if (!std::isfinite(fraction) || fraction < 0.0 || fraction > 1.0)
-                        {
-                            return false;
-                        }
-                        work[j] = Interpolate(work[j - 1], work[j], fraction);
-                    }
-                }
-                controls[control] = work[degree];
-            }
-            return true;
-        }
+        using HomogeneousCurvePoint = Detail::HomogeneousNurbsControl;
+        using Detail::BezierControlsForNurbsSpan;
+        using Detail::NurbsBezierControlPoint;
+        using Detail::SplitNurbsBezierControls;
 
         bool BoundHomogeneousControls(const std::vector<HomogeneousCurvePoint>& controls,
                                      double coordinateScale,
@@ -183,17 +182,8 @@ namespace Geometry
         {
             for (const auto& control : controls)
             {
-                if (!(control.weight > 0.0) || !std::isfinite(control.weight))
-                {
-                    return false;
-                }
-                const SCPoint3d point{control.x / control.weight * coordinateScale,
-                                      control.y / control.weight * coordinateScale,
-                                      control.z / control.weight * coordinateScale};
-                if (!point.IsValid())
-                {
-                    return false;
-                }
+                SCPoint3d point{};
+                if (!Detail::NurbsBezierControlPoint(control, coordinateScale, point)) return false;
                 bounds.ExpandToInclude(point);
             }
             return bounds.IsValid();
@@ -203,19 +193,7 @@ namespace Geometry
                                  std::vector<HomogeneousCurvePoint>& left,
                                  std::vector<HomogeneousCurvePoint>& right)
         {
-            const std::size_t degree = controls.size() - 1;
-            auto work = controls;
-            left.resize(controls.size());
-            right.resize(controls.size());
-            for (std::size_t level = 0; level <= degree; ++level)
-            {
-                left[level] = work[0];
-                right[degree - level] = work[degree - level];
-                for (std::size_t j = 0; j < degree - level; ++j)
-                {
-                    work[j] = Interpolate(work[j], work[j + 1], 0.5);
-                }
-            }
+            Detail::SplitNurbsBezierControls(controls, left, right);
         }
 
         SCSurfaceProjection3d RefineSurfaceProjection(
@@ -688,6 +666,380 @@ namespace Geometry
         if (!point.IsValid() || !curve.IsValid(tolerance))
         {
             return {};
+        }
+
+        if (const auto* transformed = dynamic_cast<const SCTransformedCurve3d*>(&curve))
+        {
+            const ISCCurve3d* source = transformed->SourceCurve();
+            SCTransform3d composedTransform = transformed->Transform();
+            std::optional<SCAffineConic3d> cadArcConic{};
+            const auto hasZeroLinearPart = [](const SCMatrix3d& matrix)
+            {
+                return matrix.m00 == 0.0 && matrix.m01 == 0.0 && matrix.m02 == 0.0 &&
+                       matrix.m10 == 0.0 && matrix.m11 == 0.0 && matrix.m12 == 0.0 &&
+                       matrix.m20 == 0.0 && matrix.m21 == 0.0 && matrix.m22 == 0.0;
+            };
+            bool chainContainsZeroLinearPart = hasZeroLinearPart(composedTransform.linear);
+            bool hasNestedTransform = false;
+            while (source != nullptr)
+            {
+                if (const auto* nested = dynamic_cast<const SCTransformedCurve3d*>(source))
+                {
+                    hasNestedTransform = true;
+                    const SCTransform3d inner = nested->Transform();
+                    chainContainsZeroLinearPart = chainContainsZeroLinearPart ||
+                        hasZeroLinearPart(inner.linear);
+                    composedTransform = {composedTransform.linear * inner.linear,
+                        composedTransform.linear * inner.translation + composedTransform.translation};
+                    source = nested->SourceCurve();
+                    continue;
+                }
+                if (const auto* cad = dynamic_cast<const SCCadCurve3d*>(source))
+                {
+                    SCArcSegment3d arc{};
+                    if (cad->TryGetArcSegment(arc))
+                    {
+                        const auto domain = cad->ParameterRange();
+                        const SCVector3d axisU = arc.startRadialUnit * arc.radius;
+                        const SCVector3d axisV = Cross(arc.unitNormal, arc.startRadialUnit) * arc.radius;
+                        SCAffineConic3d convertedArc(arc.center, axisU, axisV, 0.0,
+                                                     arc.signedSweepRad, domain);
+                        if (convertedArc.IsValid(tolerance)) cadArcConic = std::move(convertedArc);
+                    }
+                    source = cad->SourceCurve();
+                    continue;
+                }
+                break;
+            }
+            if (chainContainsZeroLinearPart)
+            {
+                const SCIntervald range = transformed->ParameterRange();
+                if (!range.IsValid()) return {};
+                const SCPoint3d projected = transformed->PointAt(range.min);
+                const double distance = CandidateDistance(point, projected);
+                const double squared = distance * distance;
+                if (!projected.IsValid() || !std::isfinite(squared)) return {};
+                if (analyticComplete != nullptr)
+                    *analyticComplete = !hasNestedTransform || distance == 0.0;
+                return {true, projected, range.min, squared};
+            }
+            const SCAffineConic3d* conic = dynamic_cast<const SCAffineConic3d*>(source);
+            if (conic == nullptr && cadArcConic.has_value()) conic = &*cadArcConic;
+            if (conic != nullptr)
+            {
+                if (ExactLinearImageIsZero(composedTransform.linear, conic->AxisU()) &&
+                    ExactLinearImageIsZero(composedTransform.linear, conic->AxisV()))
+                {
+                    const SCIntervald range = transformed->ParameterRange();
+                    if (!range.IsValid()) return {};
+                    const SCPoint3d projected = transformed->PointAt(range.min);
+                    const double distance = CandidateDistance(point, projected);
+                    const double squared = distance * distance;
+                    if (!projected.IsValid() || !std::isfinite(squared)) return {};
+                    if (analyticComplete != nullptr)
+                        *analyticComplete = !hasNestedTransform || distance == 0.0;
+                    return {true, projected, range.min, squared};
+                }
+                if (ExactLinearTransformPreservesCircle(
+                        composedTransform.linear, conic->AxisU(), conic->AxisV()))
+                {
+                    const auto range = transformed->ParameterRange();
+                    const auto domain = conic->ParameterRange();
+                    const double domainSpan = domain.max - domain.min;
+                    const double sweep = conic->SweepAngle();
+                    const SCPoint3d center = composedTransform.Apply(conic->Center());
+                    const SCVector3d axisU = composedTransform.Apply(conic->AxisU());
+                    const SCVector3d axisV = composedTransform.Apply(conic->AxisV());
+                    const double radiusU = std::hypot(axisU.x, axisU.y, axisU.z);
+                    const double radiusV = std::hypot(axisV.x, axisV.y, axisV.z);
+                    if (!range.IsValid() || !domain.IsValid() || !std::isfinite(domainSpan) || domainSpan <= 0.0 ||
+                        !std::isfinite(sweep) || sweep == 0.0 || !center.IsValid() ||
+                        !axisU.IsValid() || !axisV.IsValid() || !std::isfinite(radiusU) || !std::isfinite(radiusV) ||
+                        radiusU <= 0.0 || radiusV <= 0.0 ||
+                        std::max(std::abs(conic->StartAngle()),
+                                 std::abs(conic->StartAngle() + sweep)) > 0x1p48)
+                        return {};
+
+                    const auto parameterAngle = [&](double parameter, double& angle)
+                    {
+                        const double normalized = (parameter - domain.min) / domainSpan;
+                        angle = conic->StartAngle() + sweep * normalized;
+                        return std::isfinite(normalized) && std::isfinite(angle);
+                    };
+                    double firstAngle = 0.0;
+                    double lastAngle = 0.0;
+                    if (!parameterAngle(range.min, firstAngle) || !parameterAngle(range.max, lastAngle))
+                        return {};
+
+                    SCBrepEdgeProjection3d best{};
+                    double bestDistance = std::numeric_limits<double>::infinity();
+                    const auto consider = [&](double parameter)
+                    {
+                        if (!std::isfinite(parameter) || parameter < range.min || parameter > range.max) return;
+                        const SCPoint3d candidate = transformed->PointAt(parameter);
+                        const double distance = CandidateDistance(point, candidate);
+                        const double squared = distance * distance;
+                        if (!candidate.IsValid() || !std::isfinite(distance) || !std::isfinite(squared)) return;
+                        if (!best.success || distance < bestDistance ||
+                            (distance == bestDistance && parameter < best.parameter))
+                        {
+                            best = {true, parameter, candidate, squared};
+                            bestDistance = distance;
+                        }
+                    };
+                    consider(range.min);
+                    if (range.max != range.min) consider(range.max);
+
+                    const SCVector3d offset = point - center;
+                    if (!offset.IsValid()) return {};
+                    const double offsetScale = std::max({std::abs(offset.x), std::abs(offset.y),
+                                                         std::abs(offset.z)});
+                    double radialU = 0.0;
+                    double radialV = 0.0;
+                    if (offsetScale > 0.0)
+                    {
+                        const SCVector3d unitU = axisU / radiusU;
+                        const SCVector3d unitV = axisV / radiusU;
+                        const SCVector3d scaledOffset = offset / offsetScale;
+                        radialU = Dot(scaledOffset, unitU);
+                        radialV = Dot(scaledOffset, unitV);
+                        if (!std::isfinite(radialU) || !std::isfinite(radialV)) return {};
+                    }
+                    if (radialU != 0.0 || radialV != 0.0)
+                    {
+                        const double angle = std::atan2(radialV, radialU);
+                        constexpr double twoPi = 2.0 * std::numbers::pi;
+                        const double minimumAngle = std::min(firstAngle, lastAngle);
+                        const double maximumAngle = std::max(firstAngle, lastAngle);
+                        const double minimumTurn = std::ceil((minimumAngle - angle) / twoPi);
+                        const double maximumTurn = std::floor((maximumAngle - angle) / twoPi);
+                        if (!std::isfinite(angle) || !std::isfinite(minimumTurn) || !std::isfinite(maximumTurn)) return {};
+                        if (minimumTurn <= maximumTurn)
+                        {
+                            const double turn = sweep > 0.0 ? minimumTurn : maximumTurn;
+                            const double candidateAngle = angle + turn * twoPi;
+                            const double normalized = (candidateAngle - conic->StartAngle()) / sweep;
+                            const double parameter = std::lerp(domain.min, domain.max, normalized);
+                            if (!std::isfinite(candidateAngle) || !std::isfinite(normalized) || !std::isfinite(parameter)) return {};
+                            consider(std::clamp(parameter, range.min, range.max));
+                        }
+                    }
+                    if (!best.success) return {};
+                    if (analyticComplete != nullptr)
+                        *analyticComplete = !hasNestedTransform || bestDistance == 0.0;
+                    return {true, best.point, best.parameter, best.distanceSquared};
+                }
+            }
+            if (const auto* nurbs = dynamic_cast<const SCNurbsCurve3d*>(source);
+                nurbs != nullptr && nurbs->Degree() == 1 && !nurbs->IsPeriodic())
+            {
+                const SCIntervald range = transformed->ParameterRange();
+                const auto& knots = nurbs->Knots();
+                const auto& controls = nurbs->ControlPoints();
+                const auto& weights = nurbs->Weights();
+                bool continuousOnRetainedRange = range.IsValid();
+                for (std::size_t runStart = 0; continuousOnRetainedRange && runStart < knots.size();)
+                {
+                    std::size_t runEnd = runStart + 1;
+                    while (runEnd < knots.size() && knots[runEnd] == knots[runStart]) ++runEnd;
+                    const std::size_t multiplicity = runEnd - runStart;
+                    const double knot = knots[runStart];
+                    if (multiplicity == 2 && knot > nurbs->StartParameter() &&
+                        knot < nurbs->EndParameter() && knot > range.min && knot <= range.max)
+                    {
+                        const std::size_t leftControl = runStart - 1;
+                        const std::size_t rightControl = runEnd - 2;
+                        if (leftControl >= controls.size() || rightControl >= controls.size())
+                        {
+                            continuousOnRetainedRange = false;
+                        }
+                        else
+                        {
+                            const auto& left = controls[leftControl];
+                            const auto& right = controls[rightControl];
+                            continuousOnRetainedRange = left.x == right.x && left.y == right.y && left.z == right.z;
+                        }
+                    }
+                    runStart = runEnd;
+                }
+
+                if (continuousOnRetainedRange)
+                {
+                    if (range.min == range.max)
+                    {
+                        const auto actual = transformed->PointAt(range.min);
+                        const double distance = CandidateDistance(point, actual);
+                        const double squared = distance * distance;
+                        if (actual.IsValid() && std::isfinite(squared))
+                        {
+                            if (analyticComplete != nullptr)
+                                *analyticComplete = !hasNestedTransform || distance == 0.0;
+                            return {true, actual, range.min, squared};
+                        }
+                    }
+                    else
+                    {
+                        SCCurveProjection3d best{};
+                        for (std::size_t span = 1; span < controls.size(); ++span)
+                        {
+                            const double knotStart = knots[span];
+                            const double knotEnd = knots[span + 1];
+                            if (!(knotStart < knotEnd) || knotEnd <= range.min || knotStart > range.max)
+                                continue;
+                            const double segmentStart = std::max(range.min, knotStart);
+                            const double segmentEnd = std::min(range.max, knotEnd);
+                            if (segmentStart > segmentEnd) continue;
+                            const double spanWidth = knotEnd - knotStart;
+                            if (!std::isfinite(spanWidth) || !(spanWidth > 0.0))
+                            {
+                                continuousOnRetainedRange = false;
+                                break;
+                            }
+                            const auto spanParameter = [&](double parameter, double& local)
+                            {
+                                if (parameter == knotStart) { local = 0.0; return true; }
+                                if (parameter == knotEnd) { local = 1.0; return true; }
+                                local = (parameter - knotStart) / spanWidth;
+                                return std::isfinite(local) && local >= 0.0 && local <= 1.0;
+                            };
+                            double localStart = 0.0;
+                            double localEnd = 0.0;
+                            if (!spanParameter(segmentStart, localStart) ||
+                                !spanParameter(segmentEnd, localEnd))
+                            {
+                                continuousOnRetainedRange = false;
+                                break;
+                            }
+                            const double weight0 = weights[span - 1];
+                            const double weight1 = weights[span];
+                            const double weightScale = std::max(weight0, weight1);
+                            const double scaledWeight0 = weight0 / weightScale;
+                            const double scaledWeight1 = weight1 / weightScale;
+                            if (!(scaledWeight0 > 0.0) || !(scaledWeight1 > 0.0) ||
+                                !std::isfinite(scaledWeight0) || !std::isfinite(scaledWeight1))
+                            {
+                                continuousOnRetainedRange = false;
+                                break;
+                            }
+                            const auto geometricFraction = [&](double local, double& fraction)
+                            {
+                                if (local == 0.0) { fraction = 0.0; return true; }
+                                if (local == 1.0) { fraction = 1.0; return true; }
+                                const double weightedEnd = local * scaledWeight1;
+                                const double denominator = (1.0 - local) * scaledWeight0 + weightedEnd;
+                                if (!(denominator > 0.0) || !std::isfinite(denominator)) return false;
+                                fraction = weightedEnd / denominator;
+                                return std::isfinite(fraction) && fraction >= 0.0 && fraction <= 1.0;
+                            };
+                            double fractionStart = 0.0;
+                            double fractionEnd = 0.0;
+                            if (!geometricFraction(localStart, fractionStart) ||
+                                !geometricFraction(localEnd, fractionEnd))
+                            {
+                                continuousOnRetainedRange = false;
+                                break;
+                            }
+                            const SCPoint3d sourceStart = nurbs->PointAt(segmentStart);
+                            const SCPoint3d sourceEnd = nurbs->PointAt(segmentEnd);
+                            const SCPoint3d logicalStart = composedTransform.Apply(sourceStart);
+                            const SCPoint3d logicalEnd = composedTransform.Apply(sourceEnd);
+                            if (!sourceStart.IsValid() || !sourceEnd.IsValid() ||
+                                !logicalStart.IsValid() || !logicalEnd.IsValid())
+                            {
+                                continuousOnRetainedRange = false;
+                                break;
+                            }
+                            const auto projected = ProjectPointToSegment3d(point, logicalStart, logicalEnd, 0.0);
+                            if (!projected.IsValid() || !projected.point.IsValid() ||
+                                !std::isfinite(projected.parameter))
+                            {
+                                continuousOnRetainedRange = false;
+                                break;
+                            }
+                            const double fraction = std::lerp(fractionStart, fractionEnd, projected.parameter);
+                            double localParameter = 0.0;
+                            if (fraction == 0.0) localParameter = localStart;
+                            else if (fraction == 1.0) localParameter = localEnd;
+                            else
+                            {
+                                const double numerator = fraction * scaledWeight0;
+                                const double denominator = scaledWeight1 * (1.0 - fraction) + numerator;
+                                if (!(denominator > 0.0) || !std::isfinite(denominator))
+                                {
+                                    continuousOnRetainedRange = false;
+                                    break;
+                                }
+                                localParameter = numerator / denominator;
+                            }
+                            if (!std::isfinite(localParameter))
+                            {
+                                continuousOnRetainedRange = false;
+                                break;
+                            }
+                            const double parameter = std::clamp(
+                                std::lerp(knotStart, knotEnd, localParameter), segmentStart, segmentEnd);
+                            const SCPoint3d actual = transformed->PointAt(parameter);
+                            const double distance = CandidateDistance(point, actual);
+                            const double squared = distance * distance;
+                            if (!actual.IsValid() || !std::isfinite(squared))
+                            {
+                                continuousOnRetainedRange = false;
+                                break;
+                            }
+                            if (!best.success || squared < best.distanceSquared ||
+                                (squared == best.distanceSquared && parameter < best.parameter))
+                                best = {true, actual, parameter, squared};
+                        }
+                        if (continuousOnRetainedRange && best.success)
+                        {
+                            if (analyticComplete != nullptr)
+                                *analyticComplete = !hasNestedTransform ||
+                                    CandidateDistance(point, transformed->PointAt(best.parameter)) == 0.0;
+                            return best;
+                        }
+                    }
+                }
+            }
+
+            if (const auto* lineCurve = dynamic_cast<const SCLineCurve3d*>(source))
+            {
+                const SCLine3d sourceLine = lineCurve->Line();
+                const SCLine3d logicalLine{composedTransform.Apply(sourceLine.origin),
+                                           composedTransform.Apply(sourceLine.direction)};
+                const SCIntervald range = transformed->ParameterRange();
+                double parameter = range.min;
+                SCPoint3d projected{};
+                if (!logicalLine.origin.IsValid() || !logicalLine.direction.IsValid() || !range.IsValid())
+                    return {};
+                const double directionScale = std::max({std::abs(logicalLine.direction.x),
+                    std::abs(logicalLine.direction.y), std::abs(logicalLine.direction.z)});
+                if (directionScale == 0.0)
+                {
+                    projected = logicalLine.origin;
+                }
+                else
+                {
+                    const SCVector3d scaledDirection = logicalLine.direction / directionScale;
+                    const double scaledLength = std::hypot(scaledDirection.x, scaledDirection.y, scaledDirection.z);
+                    const SCVector3d unitDirection = scaledDirection / scaledLength;
+                    const SCVector3d offset = point - logicalLine.origin;
+                    if(!offset.IsValid())return {};
+                    const double projectedLength=Dot(offset,unitDirection);
+                    if(!std::isfinite(projectedLength))return {};
+                    const double unconstrained=(projectedLength/scaledLength)/directionScale;
+                    if(!std::isfinite(unconstrained))return {};
+                    parameter=std::clamp(unconstrained,range.min,range.max);
+                    projected = logicalLine.PointAt(parameter);
+                }
+                const SCPoint3d actual = transformed->PointAt(parameter);
+                const double distance = CandidateDistance(point, actual);
+                const double squared = distance * distance;
+                if (!actual.IsValid() || !std::isfinite(parameter) || !std::isfinite(squared))
+                    return {};
+                if (analyticComplete != nullptr)
+                    *analyticComplete = !hasNestedTransform || distance == 0.0;
+                return {true, actual, parameter, squared};
+            }
         }
 
         if (const auto* lineCurve = dynamic_cast<const SCLineCurve3d*>(&curve))

@@ -119,6 +119,11 @@ constexpr bool HasGeometryResultContract =
 
 static_assert(true);
 
+static_assert(HasGeometryResultContract<Geometry::SCBulgeArcResult3d>);
+static_assert(HasGeometryResultContract<Geometry::SCGeometryCurveBoundsResult3d>);
+static_assert(HasGeometryResultContract<Geometry::SCCurveSamplingResult3d>);
+static_assert(HasGeometryResultContract<Geometry::SCCurveDepthClipResult3d>);
+static_assert(HasGeometryResultContract<Geometry::SCAffineConicEvaluationResult3d>);
 static_assert(HasGeometryResultContract<Geometry::SCLinePlaneIntersection3dWithStatus>);
 static_assert(HasGeometryResultContract<Geometry::SCPlanePlaneIntersection3dWithStatus>);
 static_assert(HasGeometryResultContract<Geometry::SCLineBrepEdgeIntersection3dWithStatus>);

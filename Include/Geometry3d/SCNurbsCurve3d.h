@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "Geometry3d/ISCCurve3d.h"
+#include "Types/Geometry3d/CadGeometryTypes3d.h"
 
 namespace Geometry
 {
@@ -93,6 +94,10 @@ namespace Geometry
         }
 
         [[nodiscard]] const std::vector<double>& Weights() const { return weights_; }
+        [[nodiscard]] SCNurbsParameterResult NormalizeParameter(
+            double parameter, const SCCadGeometryTolerance& tolerance = {}) const;
+        [[nodiscard]] SCCadGeometryValidationResult ValidatePeriodicContract(
+            const SCCadGeometryTolerance& tolerance = {}) const;
 
     private:
         friend SCCurveEval3d Detail::EvaluateValidatedNurbsCurve(const SCNurbsCurve3d&, double, int);
