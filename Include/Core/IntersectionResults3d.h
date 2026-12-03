@@ -2,11 +2,13 @@
 
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <vector>
 
 #include "Export/GeometryExport.h"
 #include "Types/Geometry2d/SCPoint2.h"
 #include "Types/Geometry3d/SCLine3d.h"
+#include "Types/Geometry3d/SCIntervald.h"
 #include "Types/Geometry3d/SCPoint3.h"
 
 namespace Geometry
@@ -109,6 +111,55 @@ namespace Geometry
         [[nodiscard]] bool IsValid() const
         {
             return !intersects || (point.IsValid() && std::isfinite(lineParameter));
+        }
+    };
+
+    enum class SCCurveIntersectionKind : std::uint8_t
+    {
+        Point,
+        Tangent
+    };
+
+    struct GEOMETRY_API SCCurveCurveIntersection3d
+    {
+        double firstParameter{0.0};
+        double secondParameter{0.0};
+        SCPoint3d firstPoint{};
+        SCPoint3d secondPoint{};
+        SCPoint3d point{};
+        SCCurveIntersectionKind kind{SCCurveIntersectionKind::Point};
+        double residual{0.0};
+        double residualBound{0.0};
+        bool residualValid{false};
+        bool residualBoundValid{false};
+
+        [[nodiscard]] bool IsValid() const
+        {
+            return std::isfinite(firstParameter) && std::isfinite(secondParameter) &&
+                   firstPoint.IsValid() && secondPoint.IsValid() && point.IsValid() &&
+                   std::isfinite(residual) && residual >= 0.0 && residualValid &&
+                   std::isfinite(residualBound) && residualBound >= 0.0 && residualBoundValid;
+        }
+    };
+
+    struct GEOMETRY_API SCCurveCurveOverlap3d
+    {
+        SCIntervald firstParameterRange{};
+        SCIntervald secondParameterRange{};
+        SCPoint3d firstStartPoint{};
+        SCPoint3d firstEndPoint{};
+        SCPoint3d secondStartPoint{};
+        SCPoint3d secondEndPoint{};
+        bool reverseParameterization{false};
+        double residualBound{0.0};
+        bool residualBoundValid{false};
+
+        [[nodiscard]] bool IsValid() const
+        {
+            return firstParameterRange.IsValid() && secondParameterRange.IsValid() &&
+                   firstStartPoint.IsValid() && firstEndPoint.IsValid() &&
+                   secondStartPoint.IsValid() && secondEndPoint.IsValid() &&
+                   std::isfinite(residualBound) && residualBound >= 0.0 && residualBoundValid;
         }
     };
 

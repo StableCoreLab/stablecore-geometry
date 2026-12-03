@@ -94,6 +94,22 @@ namespace Geometry
     [[nodiscard]] GEOMETRY_API SCLineSurfaceIntersection3dWithStatus IntersectLineSurfaceWithStatus(
         const SCLine3d& primitive, const ISCSurface& target, const SCGeometryTolerance3d& tolerance = {});
 
+    struct GEOMETRY_API SCCurveCurveIntersections3dWithStatus
+    {
+        SCGeometryOperationState state{SCGeometryOperationState::InvalidInput};
+        bool payloadValid{false};
+        std::vector<SCCurveCurveIntersection3d> intersections{};
+        std::vector<SCCurveCurveOverlap3d> overlaps{};
+        SCGeometryEvidenceStatus evidence{};
+    };
+
+    [[nodiscard]] GEOMETRY_API SCCurveCurveIntersections3dWithStatus IntersectCurvesWithStatus(
+        const ISCCurve3d& firstCurve, const SCIntervald& firstRange,
+        const ISCCurve3d& secondCurve, const SCIntervald& secondRange,
+        const SCGeometryTolerance3d& tolerance = {});
+
+    using SCCurveIntersections3dWithStatus = SCCurveCurveIntersections3dWithStatus;
+
     struct GEOMETRY_API SCLineCurveIntersection3dWithStatus
     {
         SCGeometryOperationState state{SCGeometryOperationState::InvalidInput};

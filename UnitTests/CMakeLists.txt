@@ -68,6 +68,7 @@ set(SCGEOMETRY_CAPABILITY_TEST_SOURCES
     Capabilities/Geometry3d/TestBodyBoolean3d.cpp
     Capabilities/Geometry3d/TestAffineConic3d.cpp
     Capabilities/Geometry3d/TestTransformedCurve3d.cpp
+    Capabilities/Geometry3d/TestCurveCurveIntersection3d.cpp
     Capabilities/Geometry3d/TestCurveSampling3d.cpp
     Capabilities/Geometry3d/TestCurveDepthClipping3d.cpp
     Capabilities/Geometry3d/TestBodyBooleanPolyhedron3d.cpp

@@ -301,6 +301,7 @@ set(SCGEOMETRY_SOURCES
     Core/Healing.cpp
     Core/Intersection.cpp
     Core/Intersection3d.cpp
+    Core/CurveCurveIntersection3d.cpp
     Core/MappedOffset.cpp
     Core/Measure.cpp
     Core/MeshConversion.cpp

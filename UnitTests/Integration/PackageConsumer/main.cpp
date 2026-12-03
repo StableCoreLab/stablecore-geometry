@@ -17,15 +17,21 @@ int main()
     const SCAffineConic3d conic({0, 0, 0}, {2, 0, 0}, {0, 1, 0}, 0.0, kPi, {0.0, 1.0});
     const auto conicEval = conic.EvaluateWithStatus(0.5, 2);
     const SCLineCurve3d cadLine = SCLineCurve3d::FromLine(SCLine3d{{0, 0, 0}, {1, 0, 0}}, {-1.0, 1.0});
+    const SCLineCurve3d crossLine = SCLineCurve3d::FromLine(SCLine3d{{0, -1, 0}, {0, 1, 0}}, {-1.0, 1.0});
+    const auto curveIntersections = IntersectCurvesWithStatus(
+        cadLine, cadLine.ParameterRange(), crossLine, crossLine.ParameterRange(), SCGeometryTolerance3d{});
     const auto cadCurve = SCCadCurve3d::FromLineCurve(cadLine);
     const auto cadBounds = BoundsWithStatus(cadCurve, {-0.5, 0.5});
     const auto cadSamples = SampleCurve(cadCurve, {-0.5, 0.5}, 0.0, 2);
     const auto transformedView = TransformCurveParameterRangeWithStatus(
         cadLine, {-0.5, 0.5}, SCTransform3d::Identity());
     const auto transformedConic = TransformAffineConicWithStatus(conic, SCTransform3d::Identity());
-    if (!cadCapabilities.bulgeToArc || !bulge.payloadValid || !conicEval.payloadValid ||
+    if (!cadCapabilities.bulgeToArc || !cadCapabilities.curveCurveIntersection ||
+        !bulge.payloadValid || !conicEval.payloadValid ||
         !cadCurve.IsValid() || !cadBounds.payloadValid || !cadSamples.payloadValid ||
-        !transformedView.payloadValid || !transformedConic.payloadValid) return 34;
+        !transformedView.payloadValid || !transformedConic.payloadValid ||
+        curveIntersections.state != SCGeometryOperationState::HasResult ||
+        !curveIntersections.payloadValid || curveIntersections.intersections.size() != 1) return 34;
     SCArcSegment2d constructedArc;
     if (!CreateArcThroughThreePoints2d({1, 0}, {0, 1}, {-1, 0}, constructedArc) ||
         !constructedArc.PointAt(0.5).AlmostEquals({0, 1})) return 33;

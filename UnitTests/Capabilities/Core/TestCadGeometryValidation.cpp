@@ -67,7 +67,7 @@ namespace Geometry
     TEST(CadGeometryValidationTest, CapabilityFlagsMatchImplementedSupport)
     {
         const auto capabilities=GetCadGeometryCapabilities();
-        EXPECT_EQ(capabilities.algorithmVersion, 3u);
+        EXPECT_EQ(capabilities.algorithmVersion, 4u);
         EXPECT_TRUE(capabilities.bulgeToArc);
         EXPECT_TRUE(capabilities.boundsLineArcNurbs);
         EXPECT_TRUE(capabilities.boundsAffineConic);
@@ -77,6 +77,7 @@ namespace Geometry
         EXPECT_TRUE(capabilities.periodicNurbsParameter);
         EXPECT_TRUE(capabilities.curveDepthClipping);
         EXPECT_TRUE(capabilities.transformedCurveView);
+        EXPECT_TRUE(capabilities.curveCurveIntersection);
     }
 
     TEST(CadGeometryValidationTest, NurbsValidationReportsFirstInvalidFieldAndIndex)

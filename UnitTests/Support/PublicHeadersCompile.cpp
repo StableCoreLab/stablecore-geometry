@@ -132,6 +132,9 @@ static_assert(HasGeometryResultContract<Geometry::SCPlaneBrepEdgeIntersection3dW
 static_assert(HasGeometryResultContract<Geometry::SCPlaneBrepVertexIntersection3dWithStatus>);
 static_assert(HasGeometryResultContract<Geometry::SCLineSurfaceIntersection3dWithStatus>);
 static_assert(HasGeometryResultContract<Geometry::SCLineCurveIntersection3dWithStatus>);
+static_assert(std::is_same_v<decltype(Geometry::SCCurveCurveIntersections3dWithStatus::state), Geometry::SCGeometryOperationState> &&
+              std::is_same_v<decltype(Geometry::SCCurveCurveIntersections3dWithStatus::payloadValid), bool> &&
+              std::is_same_v<decltype(Geometry::SCCurveCurveIntersections3dWithStatus::evidence), Geometry::SCGeometryEvidenceStatus>);
 static_assert(HasGeometryResultContract<Geometry::SCLineCurveOnSurfaceIntersection3dWithStatus>);
 static_assert(HasGeometryResultContract<Geometry::SCPlaneCurveIntersection3dWithStatus>);
 static_assert(HasGeometryResultContract<Geometry::SCPlaneCurveOnSurfaceIntersection3dWithStatus>);

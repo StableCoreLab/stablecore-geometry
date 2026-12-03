@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cmath>
+#include <cstddef>
 
 #include "Export/GeometryExport.h"
 #include "Support/Epsilon.h"
@@ -15,13 +16,16 @@ namespace Geometry
         double angleEpsilon{Geometry::kDefaultAngleEpsilon};
         double parameterEpsilon{Geometry::kDefaultParameterEpsilon};
         double boxPadding{Geometry::kDefaultEpsilon};
+        std::size_t maxIntersectionNodes{4096};
+        std::size_t maxIntersectionIterations{32};
 
         [[nodiscard]] bool IsValid() const
         {
             return std::isfinite(distanceEpsilon) && distanceEpsilon >= 0.0 &&
                    std::isfinite(angleEpsilon) && angleEpsilon >= 0.0 &&
                    std::isfinite(parameterEpsilon) && parameterEpsilon >= 0.0 &&
-                   std::isfinite(boxPadding) && boxPadding >= 0.0;
+                   std::isfinite(boxPadding) && boxPadding >= 0.0 &&
+                   maxIntersectionNodes > 0 && maxIntersectionIterations > 0;
         }
     };
 

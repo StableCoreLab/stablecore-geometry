@@ -257,6 +257,7 @@ namespace Geometry
         bool controlledSampling{false};
         bool periodicNurbsParameter{false};
         bool curveDepthClipping{false};
+        bool curveCurveIntersection{false};
     };
 
     struct GEOMETRY_API SCNurbsParameterPayload

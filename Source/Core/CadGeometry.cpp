@@ -1849,7 +1849,7 @@ namespace Geometry
     SCCadGeometryCapabilities GetCadGeometryCapabilities()
     {
         SCCadGeometryCapabilities result{};
-        result.algorithmVersion = 3;
+        result.algorithmVersion = 4;
         result.bulgeToArc = true;
         result.boundsLineArcNurbs = true;
         result.boundsAffineConic = true;
@@ -1859,6 +1859,7 @@ namespace Geometry
         result.controlledSampling = true;
         result.periodicNurbsParameter = true;
         result.curveDepthClipping = true;
+        result.curveCurveIntersection = true;
         return result;
     }
 
