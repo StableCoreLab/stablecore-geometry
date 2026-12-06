@@ -424,6 +424,13 @@ TEST(OffsetTest, PerSideOffsetRejectsInvalidInputsAndKeepsSourceHole)
     EXPECT_FALSE(Offset(source, positiveInfinityDistances, {}, epsilon).IsValid(epsilon));
     EXPECT_FALSE(Offset(source, negativeInfinityDistances, {}, epsilon).IsValid(epsilon));
     EXPECT_FALSE(Offset(source, zeroDistances, {}, 0.0).IsValid());
+    EXPECT_FALSE(Offset(source, zeroDistances, {}, -epsilon).IsValid());
+    EXPECT_FALSE(Offset(source, zeroDistances, {},
+                        std::numeric_limits<double>::quiet_NaN()).IsValid());
+    EXPECT_FALSE(Offset(source, zeroDistances, {},
+                        std::numeric_limits<double>::infinity()).IsValid());
+    EXPECT_FALSE(Offset(source, zeroDistances, {},
+                        -std::numeric_limits<double>::infinity()).IsValid());
     EXPECT_FALSE(Offset(source, zeroDistances,
                         {std::numeric_limits<double>::quiet_NaN()}, epsilon).IsValid(epsilon));
     EXPECT_FALSE(Offset(source, zeroDistances,
@@ -446,18 +453,38 @@ TEST(OffsetTest, PerSideOffsetRejectsInvalidInputsAndKeepsSourceHole)
 
 TEST(OffsetTest, PerSideOffsetUsesPublicSignIndependentOfRingOrientation)
 {
+    constexpr double epsilon = 1e-9;
     const SCPolygon2d ccw(SCPolyline2d(
         {{0.0, 0.0}, {4.0, 0.0}, {4.0, 4.0}, {0.0, 4.0}}, SCPolylineClosure::Closed));
     const SCPolygon2d cw(SCPolyline2d(
         {{0.0, 0.0}, {0.0, 4.0}, {4.0, 4.0}, {4.0, 0.0}}, SCPolylineClosure::Closed));
-    const std::vector<double> ccwDistances(4, 0.5);
-    const std::vector<double> cwDistances(4, 0.5);
-    const SCPolygon2d expandedCcw = Offset(ccw, ccwDistances);
-    const SCPolygon2d expandedCw = Offset(cw, cwDistances);
-    ASSERT_TRUE(expandedCcw.IsValid());
-    ASSERT_TRUE(expandedCw.IsValid());
-    EXPECT_NEAR(expandedCcw.Area(), expandedCw.Area(), 1e-9);
-    EXPECT_NEAR(expandedCcw.Area(), 25.0, 1e-9);
+
+    const std::vector<double> ccwOutward(4, 0.5);
+    const std::vector<double> cwOutward(4, 0.5);
+    const SCPolygon2d expandedCcw = Offset(ccw, ccwOutward, {}, epsilon);
+    const SCPolygon2d expandedCw = Offset(cw, cwOutward, {}, epsilon);
+    ASSERT_TRUE(expandedCcw.IsValid(epsilon));
+    ASSERT_TRUE(expandedCw.IsValid(epsilon));
+    EXPECT_NEAR(expandedCcw.Area(epsilon), 25.0, 1e-9);
+    EXPECT_NEAR(expandedCw.Area(epsilon), expandedCcw.Area(epsilon), 1e-9);
+
+    const std::vector<double> ccwInward(4, -0.5);
+    const std::vector<double> cwInward(4, -0.5);
+    const SCPolygon2d insetCcw = Offset(ccw, ccwInward, {}, epsilon);
+    const SCPolygon2d insetCw = Offset(cw, cwInward, {}, epsilon);
+    ASSERT_TRUE(insetCcw.IsValid(epsilon));
+    ASSERT_TRUE(insetCw.IsValid(epsilon));
+    EXPECT_NEAR(insetCcw.Area(epsilon), 9.0, 1e-9);
+    EXPECT_NEAR(insetCw.Area(epsilon), insetCcw.Area(epsilon), 1e-9);
+
+    // CW 环的边序与 CCW 环相反，因此混合距离也按反向边序映射。
+    const std::vector<double> ccwMixed{0.1, -0.05, -0.1, 0.05};
+    const std::vector<double> cwMixed{0.05, -0.1, -0.05, 0.1};
+    const SCPolygon2d mixedCcw = Offset(ccw, ccwMixed, {}, epsilon);
+    const SCPolygon2d mixedCw = Offset(cw, cwMixed, {}, epsilon);
+    ASSERT_TRUE(mixedCcw.IsValid(epsilon));
+    ASSERT_TRUE(mixedCw.IsValid(epsilon));
+    EXPECT_NEAR(mixedCcw.Area(epsilon), mixedCw.Area(epsilon), 1e-9);
 }
 
 TEST(OffsetTest, PerSideOffsetPreservesArcsAndLimitsMixedJoin)
@@ -552,12 +579,67 @@ TEST(OffsetTest, PerSideOffsetPreservesArcsAndLimitsMixedJoin)
     }
 
     const std::vector<double> failingDistances{4.0, -4.0, 0.0, 0.0, 0.0};
+    const SCLineSegment2d sourceLine({0.0, 0.0}, {10.0, 0.0});
+    const SCArcSegment2d sourceArc(
+        SCPoint2d{15.0, 5.0}, radius, -3.0 * std::numbers::pi_v<double> / 4.0,
+        std::numbers::pi_v<double> / 2.0);
+    const SCLineSegment2d effectiveLine = Offset(sourceLine, -4.0, epsilon);
+    const SCArcSegment2d effectiveArc = Offset(sourceArc, 4.0, epsilon);
+    const SCPoint2d lineEnd = effectiveLine.endPoint;
+    const SCPoint2d arcStart = effectiveArc.StartPoint();
+    const double connectorLength = std::hypot(arcStart.x - lineEnd.x, arcStart.y - lineEnd.y);
+    EXPECT_NEAR(connectorLength, 7.39, 0.01);
+    EXPECT_GT(connectorLength, 4.0);
     EXPECT_FALSE(Offset(source, failingDistances, {1.0}, epsilon).IsValid(epsilon));
 
     const std::vector<double> invalidArcRadius{0.0, -radius, 0.0, 0.0, 0.0};
     EXPECT_FALSE(Offset(source, invalidArcRadius, {}, epsilon).IsValid(epsilon));
 }
 
+
+TEST(OffsetTest, PerSideUniformOffsetMatchesLegacyAtMiterLimitFallback)
+{
+    constexpr double epsilon = 1e-9;
+    const SCPolygon2d source(SCPolyline2d(
+        {{0.0, 0.0}, {10.0, 0.0}, {10.0, 10.0}, {0.0, 10.0}}, SCPolylineClosure::Closed));
+    const std::vector<double> distances(4, 1.0);
+    const Geometry::SCOffsetOptions2d options{1.0};
+
+    const SCPolygon2d perSide = Offset(source, distances, options, epsilon);
+    const SCPolygon2d uniform = Offset(source, 1.0, options, epsilon);
+    ASSERT_TRUE(perSide.IsValid(epsilon));
+    ASSERT_TRUE(uniform.IsValid(epsilon));
+    EXPECT_NEAR(perSide.Area(epsilon), uniform.Area(epsilon), 1e-9);
+    ASSERT_EQ(perSide.OuterRing().PointCount(), uniform.OuterRing().PointCount());
+    for (std::size_t i = 0; i < perSide.OuterRing().PointCount(); ++i)
+    {
+        EXPECT_TRUE(perSide.OuterRing().VertexAt(i).AlmostEquals(
+            uniform.OuterRing().VertexAt(i), epsilon));
+    }
+}
+
+TEST(OffsetTest, PerSideUniformOffsetMatchesLegacyForNearlyParallelEdges)
+{
+    constexpr double epsilon = 1e-9;
+    const SCPolygon2d source(SCPolyline2d(
+        {{0.0, 0.0}, {5.0, 1e-5}, {10.0, 0.0}, {10.0, 10.0}, {0.0, 10.0}},
+        SCPolylineClosure::Closed));
+    ASSERT_TRUE(source.IsValid(epsilon));
+    const std::vector<double> distances(5, 1e-6);
+    const Geometry::SCOffsetOptions2d options{4.0};
+
+    const SCPolygon2d perSide = Offset(source, distances, options, epsilon);
+    const SCPolygon2d uniform = Offset(source, 1e-6, options, epsilon);
+    ASSERT_TRUE(perSide.IsValid(epsilon));
+    ASSERT_TRUE(uniform.IsValid(epsilon));
+    EXPECT_NEAR(perSide.Area(epsilon), uniform.Area(epsilon), 1e-9);
+    ASSERT_EQ(perSide.OuterRing().PointCount(), uniform.OuterRing().PointCount());
+    for (std::size_t i = 0; i < perSide.OuterRing().PointCount(); ++i)
+    {
+        EXPECT_TRUE(perSide.OuterRing().VertexAt(i).AlmostEquals(
+            uniform.OuterRing().VertexAt(i), epsilon));
+    }
+}
 
 TEST(OffsetTest, PerSideOffsetRejectsSelfIntersectingConcaveResult)
 {
