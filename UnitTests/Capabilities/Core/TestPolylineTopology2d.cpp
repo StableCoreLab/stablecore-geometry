@@ -31,6 +31,15 @@ TEST(FindSharedEdgesTest, FindsReversedSharedEdge)
     EXPECT_TRUE(result.spans[0].bDirectionAligned);
 }
 
+TEST(FindSharedEdgesTest, RejectsTwoVertexClosedPolyline)
+{
+    const auto degenerate = SCPolyline2d({{0, 0}, {10, 0}}, SCPolylineClosure::Closed);
+    const auto result = FindSharedEdges(degenerate, Rectangle(0, 0, 10, 10));
+    EXPECT_FALSE(result.valid);
+    EXPECT_TRUE(result.spans.empty());
+    EXPECT_EQ(result.epsUsed, 0.0);
+}
+
 TEST(FindSharedEdgesTest, RejectsOpenPolyline)
 {
     const auto result = FindSharedEdges(SCPolyline2d({{0, 0}, {1, 0}, {1, 1}}), Rectangle(0, 0, 1, 1));
