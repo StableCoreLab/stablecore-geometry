@@ -2,7 +2,7 @@
 
 > 状态：已实现，已完成代码审查与相关测试
 > 适用仓库：`SCGeometry / Geometry`
-> 需求来源：Quantity 仓库 `Docs/SCGeometry-OffsetPerSide需求.md`
+> 业务依据：Quantity 仓库《筏板基础四种绘制方式实施方案》中的板/筏板按边偏移场景
 > 方案范围：实现并验证 `SCPolygon2d` 的按边偏移 API。
 
 ## 1. 方案结论
@@ -284,8 +284,7 @@ SCPolygon2d AssembleOffsetPolygon(
 | `Geometry: Source/Core/SCPathOps.cpp` | 在严格选项下补充分割和去重后的悬空端点检查，禁止在未允许修复时调用 `PruneDanglingSegments` 删除悬空边；保留现有默认修复路径
 | `Geometry: UnitTests/Capabilities/Geometry2d/TestOffset.cpp` | 增加按边 API 的单元测试，复用现有 Offset 测试夹具和断言风格
 | `Geometry: UnitTests/Capabilities/Geometry2d/TestShapesPathOpsPolygon.cpp` | 扩展直接调用 `BuildMultiPolygonByLinesWithDiagnostics` 的严格模式回归，验证后处理悬空边被拒绝且默认修复行为保持不变
-| `Quantity: Docs/SCGeometry-OffsetPerSide需求.md` | 需求规定源孔按原几何复制；本方案结合板/筏板最终只消费区域几何的场景，补充源孔与拓扑重建孔在 `epsilon` 内 `Equal` 时保留一个重建孔的去重例外，具体语义见第 2.3 节和第 7 节
-| `Quantity: Docs/Design/UI/建模功能/筏板与板/筏板基础四种绘制方式实施方案.md` | 已同步为 `Offset` 多边形按边重载，保持业务距离数组的边序和正负号说明一致
+| `Quantity: Docs/Design/UI/建模功能/筏板与板/筏板基础四种绘制方式实施方案.md` | 提供板/筏板场景的边序、距离符号和调用约束；API 实现细节以本方案和公开接口为准
 
 ### 8.2 不修改文件
 
