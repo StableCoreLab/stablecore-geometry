@@ -14,9 +14,9 @@ G-01～G-09 已在当前 Geometry 中形成公开接口、实现、能力测试�
 ## 2. 共同设计约束
 
 1. 新接口使用结构化状态结果，至少包含 `state/status`、`payloadValid`、`payload` 和 `evidence`；`payloadValid=false` 时调用方不得读取 payload。成功结果必须显式将 `evidence.reasons` 设为 `None`，不能依赖默认值。
-2. 所有点、向量、角度、矩阵、容差和中间结果先检查有限性。非法输入返回 `InvalidInput`，无法证明结果完整或数值安全时返回 `Unknown`，不能用普通失败值伪装成几何结论；`Unrepresentable` 只表示数值不可表示，证明不足使用 `NoProof` 或相应原因。
+2. 所有点、向量、角度、矩阵、容差和中间结果先检查有限性。非法输入返回 `InvalidInput`；G-10 无法证明结果完整或数值安全时返回 `Unknown`，G-11 对应返回 `Incomplete` 或 `BudgetExhausted`，不能用普通失败值伪装成几何结论。`Unrepresentable` 只表示数值不可表示，证明不足使用 `NoProof` 或相应原因。
 3. 所有距离容差使用 `SCGeometryTolerance3d`；单位轴校验使用独立的无量纲单位长度容差，不能把长度容差直接当作单位轴误差。
-4. 结果分类必须区分 `NoResult`、`BoundaryTouch`、`Intersects` 和 `Inside` 的几何含义，并通过证据字段说明判定是否完整。
+4. 结果契约必须区分操作状态 `NoResult` 与关系分类 `Outside`、`BoundaryTouch`、`Intersects`、`Inside` 的几何含义，并通过证据字段说明判定是否完整。
 5. 保持现有 `SCTransform3d`、`TriangleMesh`、`SCBox3d` 和 `PolyhedronBody` 的接口兼容；新增能力以新头文件和新符号提供。
 
 ## 3. G-10 三维单位轴-角旋转
@@ -86,7 +86,7 @@ v' = v*cos(theta) + (k×v)*sin(theta) + k*(k·v)*(1-cos(theta))
 - 修改 `Include/Geometry.h`，引入新公开头；
 - 修改 `CMakeLists.txt`，登记头文件和实现；
 - 新增 `UnitTests/Capabilities/Geometry3d/TestTransform3d.cpp`；
-- 修改公开头独立编译清单，将 `Transform3d.h`、`QueryVolume3d.h` 和 `GeometryCapabilities.h` 分别独立包含；包消费者清单验证新符号导出。
+- 修改公开头独立编译清单，将 `Transform3d.h`、`SCConvexPolyhedron3d.h`、`QueryVolume3d.h` 和 `GeometryCapabilities.h` 分别独立包含；包消费者清单验证新符号导出。
 
 能力测试覆盖：三个基轴、任意斜轴、正负角度、零角度、接近零角度、接近半周、大角度、零向量、长度保持、非单位轴、零轴、非有限向量/轴/角度、非法容差（包括 `unitAxisEpsilon >= 1`）和不可表示结果。每个失败场景都检查状态和 `payloadValid`，不能只检查返回向量。
 
@@ -98,10 +98,10 @@ Quantity 删除 `SC3DViewportController::RotateAboutAxis` 中的 Rodrigues 公�
 
 ### 4.1 有限凸体类型
 
-新增 `Include/Brep/SCConvexPolyhedron3d.h`，直接包含 `<array>`、`Export/GeometryExport.h`、`Types/Geometry3d/SCGeometryTypes3d.h` 和 `Types/Geometry3d/SCPlane.h`，不依赖 `Geometry.h`；定义有限闭合凸体值类型 `SCConvexPolyhedron3d`。类型至少保存：
+新增 `Include/Brep/SCConvexPolyhedron3d.h`，直接包含 `<array>`、`<cstddef>`、`Export/GeometryExport.h`、`Types/Geometry3d/SCGeometryTypes3d.h` 和 `Types/Geometry3d/SCPlane.h`，不依赖 `Geometry.h`；按现有 `PolyhedronBody` 的类级导出约定定义 `class GEOMETRY_API SCConvexPolyhedron3d`。类型至少保存：
 
 - 按固定顺序排列的有限顶点；
-- 六个有向边界平面或等价的凸半空间；
+- 六个有向边界平面或等价的凸半空间；平面法向统一保存为有限单位法向，或同时保存法向长度并在距离比较时完成换算；
 - 面、棱、顶点的确定性索引关系；
 - 体积和有效性检查所需的缓存或可重建数据。
 
@@ -162,7 +162,7 @@ RelateTriangleMeshToConvexVolumeWithStatus(
     const SCGeometryTolerance3d& tolerance);
 ```
 
-`SCConvexPolyhedron3d` 的按值成员需要在结果结构声明前完成完整定义；避免在公共状态头中引入循环依赖。对查询体构造结果，`Complete` 表示八角点已完成验证并且 `payloadValid=true`；对网格关系结果，`Complete` 表示所有三角形关系均已完成并且 `payloadValid=true`。`Complete` 结果将 `evidence.region` 和 `evidence.negativeCompleteness` 设为 `Verified` 并将原因设为 `None`；`Incomplete` 或 `BudgetExhausted` 将完整性证据设为 `Unknown`；`InvalidInput` 原因设为 `InvalidInput`。`InvalidInput`、`Incomplete` 和 `BudgetExhausted` 均为不可消费结果。`payload.allTrianglesInsideOrBoundaryTouch` 必须明确表示每个正式三角形的关系都属于 `Inside` 或 `BoundaryTouch`，空网格不满足该条件。若需要逐三角形诊断索引，另增不改变上述主结果布局的诊断接口。
+`SCConvexPolyhedron3d` 的按值成员需要在结果结构声明前完成完整定义；避免在公共状态头中引入循环依赖。对查询体构造结果，`Complete` 表示八角点已完成验证并且 `payloadValid=true`；对网格关系结果，`Complete` 表示所有三角形关系均已完成并且 `payloadValid=true`。`Incomplete` 表示有限计算无法证明几何结论，`BudgetExhausted` 仅表示实现使用的工作预算已耗尽；初版固定候选轴 SAT 不使用搜索预算，因此正常路径不产生 `BudgetExhausted`，但必须保留该状态的传播契约。前者使用 `NoProof` 或 `Unrepresentable`，后者使用 `SearchIncomplete` 或 `SampleBudgetExceeded`。`Complete` 结果将 `evidence.region` 和 `evidence.negativeCompleteness` 设为 `Verified` 并将原因设为 `None`；`Incomplete` 或 `BudgetExhausted` 将完整性证据设为 `Unknown`；`InvalidInput` 原因设为 `InvalidInput`。`InvalidInput`、`Incomplete` 和 `BudgetExhausted` 均为不可消费结果。`payload.allTrianglesInsideOrBoundaryTouch` 必须明确表示每个正式三角形的关系都属于 `Inside` 或 `BoundaryTouch`，空网格不满足该条件。若需要逐三角形诊断索引，另增不改变上述主结果布局的诊断接口。
 
 ### 4.3 查询体构造规则
 
@@ -175,21 +175,21 @@ RelateTriangleMeshToConvexVolumeWithStatus(
 
 构造入口按以下顺序处理：
 
-1. 检查八个点和容差有限，拒绝空体、重复点和不可表示的坐标。
+1. 先检查 `tolerance.IsValid()`，再检查八个点有限，拒绝空体、重复点和不可表示的坐标。
 2. 检查近、远平面各自是非退化正交矩形：相邻边互相垂直，对边平行且长度一致；正交、平行和方向夹角比较统一使用 `angleEpsilon`，边长和端点距离比较使用 `distanceEpsilon`。近远对应边方向用 `angleEpsilon`、长度用 `distanceEpsilon` 验证一致。四条近远对应的深度边必须有限、长度和相互差异按 `distanceEpsilon` 验证，且不能退化。
 3. 检查深度边按 `angleEpsilon` 垂直于近、远平面，远平面必须是近平面沿同一深度方向的正向平移，四个对应位移的方向按 `angleEpsilon`、长度和分量按 `distanceEpsilon` 验证一致；跨度必须大于 `distanceEpsilon`，近平面与远平面不能交换或重合。计算六个边界平面并统一为“体内满足半空间”的方向。
 4. 检查六个面构成闭合凸体：每个顶点满足全部半空间，所有面法向非零，面面积严格大于 `distanceEpsilon * distanceEpsilon`、体积严格大于 `distanceEpsilon * distanceEpsilon * distanceEpsilon`，且不存在自交或凹陷；这些乘积或相关比较发生溢出、下溢或无法证明时返回 `Incomplete`。
-5. 构造 `SCConvexPolyhedron3d`，保留输入角点顺序和稳定面索引；任一步骤无法证明时返回 `Incomplete` 或 `payloadValid=false`，不能返回近似查询体。
+5. 构造 `SCConvexPolyhedron3d`，保留输入角点顺序和稳定面索引；任一步骤无法证明时返回 `Incomplete` 或 `BudgetExhausted`，并保持 `payloadValid=false`，不能返回近似查询体。
 
 实现不得通过 `SCBox3d`、AABB 或八个顶点采样替代凸体验证。对相机生成的正常正交角点，构造结果应为确定性 `Complete + payloadValid=true`。
 
 ### 4.4 三角形与凸体关系
 
-对每个正式三角形执行三角形与凸多面体的有限精确关系判断；空网格、无效索引或退化三角形返回 `InvalidInput`，不产生关系 payload：
+对每个正式三角形执行基于有限浮点数和统一容差的正式关系判断；空网格、无效索引或退化三角形返回 `InvalidInput`，不产生关系 payload：
 
-- 先验证网格、三角形索引、顶点和查询体有效；退化三角形按输入无效处理，不能把退化面当作普通相交面。
+- 先验证容差、网格、三角形索引、顶点和查询体有效；退化三角形按输入无效处理，不能把退化面当作普通相交面。
 - 使用凸体六个面法向、三角形法向以及三角形边与凸体棱的叉积作为 SAT 候选分离轴；每条保留轴先用稳定范数归一化，零轴直接跳过，无法证明非零或归一化结果有限时返回 `Incomplete`。归一化后投影间隙才使用线性 `distanceEpsilon` 比较。
-- 对每条轴以带符号投影区间比较判定分离、边界接触和三角形内部的正面积相交；严格分离间隙超过 `distanceEpsilon` 时为 `Outside`，只有零面积接触或容差带内接触时为 `BoundaryTouch`，正面积重叠超出容差时为 `Intersects`。比较过程使用同一 `distanceEpsilon`，避免因单点误差把接触归为外部。
+- 对每条轴以带符号投影区间比较判定分离、边界接触和体内相交；严格分离间隙超过 `distanceEpsilon` 时为 `Outside`，零面积接触、与边界共面的正面积重叠或容差带内接触均为 `BoundaryTouch`，只有穿入体内并具有超过 `distanceEpsilon` 的正深度时才为 `Intersects`。比较过程使用同一 `distanceEpsilon`，避免因单点误差把接触归为外部。
 - 三角形全部顶点严格位于体内且到所有边界的最小距离均大于 `distanceEpsilon` 时分类为 `Inside`；距离落入容差带或仅触碰面、棱、顶点时分类为 `BoundaryTouch`；存在穿越或部分重叠时分类为 `Intersects`；存在可证明分离轴时分类为 `Outside`。
 - 不使用网格 AABB、单条射线、顶点命中或固定采样作为最终关系结果。
 
@@ -212,7 +212,7 @@ RelateTriangleMeshToConvexVolumeWithStatus(
 - 新增 `Source/Brep/SCConvexPolyhedron3d.cpp`；
 - 新增 `Include/Core/QueryVolume3d.h`；
 - 新增 `Source/Core/QueryVolume3d.cpp`；
-- 修改 `Include/Geometry.h`、`CMakeLists.txt` 和公开头独立编译清单，将 `QueryVolume3d.h` 和 `GeometryCapabilities.h` 纳入安装与独立包含检查；
+- 修改 `Include/Geometry.h`、`CMakeLists.txt` 和公开头独立编译清单，由伞头引入并将 `SCConvexPolyhedron3d.h`、`QueryVolume3d.h` 和 `GeometryCapabilities.h` 纳入安装与独立包含检查；
 - 新增 `UnitTests/Capabilities/Geometry3d/TestQueryVolume3d.cpp`；
 - 新增 `Include/Core/GeometryCapabilities.h`、`Source/Core/GeometryCapabilities.cpp`，提供 G-10/G-11 的通用能力声明；
 - 更新 `docs/使用/使用说明.md` 和 `docs/质量/几何能力矩阵.md`，记录入口、状态和当前支持边界；
@@ -254,4 +254,4 @@ struct GEOMETRY_API SCGeometryCapabilities
 - G-11 通过八角点构造、闭合凸性、非退化性、四类关系和非法输入验收；
 - Quantity 删除本地轴角旋转、查询体构造、凸性判断和三角形关系算法；
 - 只有能力声明开启且状态为 `Complete`/`HasResult`、证据满足消费门槛时，Quantity 才移除对应缺口标记；
-- 仍无法证明的结果必须继续返回结构化未知状态，不能用 AABB、射线、顶点采样或固定近似替代正式能力。
+- 仍无法证明的结果必须继续返回结构化未知状态：G-10 使用 `Unknown`，G-11 使用 `Incomplete` 或 `BudgetExhausted`；不能用 AABB、射线、顶点采样或固定近似替代正式能力。
