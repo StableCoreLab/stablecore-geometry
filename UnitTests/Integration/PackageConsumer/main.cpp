@@ -13,6 +13,15 @@ int main()
 {
     using namespace Geometry;
     const auto cadCapabilities = GetCadGeometryCapabilities();
+    const auto geometryCapabilities = GetGeometryCapabilities();
+    const auto rotation = RotateVectorAroundAxisWithStatus({1.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, kPi * 0.5);
+    const std::array<SCPoint3d, 8> queryCorners{{{-1, 1, -1}, {1, 1, -1}, {1, -1, -1}, {-1, -1, -1},
+                                                   {-1, 1, 1}, {1, 1, 1}, {1, -1, 1}, {-1, -1, 1}}};
+    const auto queryVolume = BuildFiniteOrthographicQueryVolumeWithStatus(queryCorners, {});
+    const TriangleMesh queryMesh({{-0.25, 0.25, 0.0}, {0.25, 0.25, 0.0}, {0.0, -0.25, 0.0}}, {{0, 1, 2}});
+    const auto queryRelation = queryVolume.payloadValid
+        ? RelateTriangleMeshToConvexVolumeWithStatus(queryMesh, queryVolume.payload, SCGeometryTolerance3d{})
+        : SCGeometryRelationResult3d{};
     const auto bulge = BulgeToArc(SCPoint2d{0, 0}, SCPoint2d{10, 0}, 1.0);
     const SCAffineConic3d conic({0, 0, 0}, {2, 0, 0}, {0, 1, 0}, 0.0, kPi, {0.0, 1.0});
     const auto conicEval = conic.EvaluateWithStatus(0.5, 2);
@@ -27,6 +36,11 @@ int main()
         cadLine, {-0.5, 0.5}, SCTransform3d::Identity());
     const auto transformedConic = TransformAffineConicWithStatus(conic, SCTransform3d::Identity());
     if (!cadCapabilities.bulgeToArc || !cadCapabilities.curveCurveIntersection ||
+        !geometryCapabilities.axisAngleRotation || !geometryCapabilities.finiteOrthographicQueryVolume ||
+        !geometryCapabilities.triangleMeshConvexVolumeRelation || rotation.state != SCGeometryOperationState::HasResult ||
+        !rotation.payloadValid || queryVolume.status != SCGeometryRelationStatus::Complete ||
+        !queryVolume.payloadValid || queryRelation.status != SCGeometryRelationStatus::Complete ||
+        !queryRelation.payloadValid || !queryRelation.payload.allTrianglesInsideOrBoundaryTouch ||
         !bulge.payloadValid || !conicEval.payloadValid ||
         !cadCurve.IsValid() || !cadBounds.payloadValid || !cadSamples.payloadValid ||
         !transformedView.payloadValid || !transformedConic.payloadValid ||
@@ -201,7 +215,10 @@ int main()
     const auto offsetEval = offsetSurface.Evaluate(0.0, 0.0, 1);
     const bool offsetAvailable = offsetEval.IsValid() &&
         offsetEval.point.AlmostEquals({0.0, 0.0, 0.2});
-    return exportedDataAvailable && projection == SCParallelSegmentProjectionRelation2d::PositiveLengthIntersection &&
+    return geometryCapabilities.algorithmVersion == 2 && geometryCapabilities.axisAngleRotation &&
+                   geometryCapabilities.finiteOrthographicQueryVolume && geometryCapabilities.triangleMeshConvexVolumeRelation &&
+                   rotation.payloadValid && queryVolume.payloadValid &&
+                   exportedDataAvailable && projection == SCParallelSegmentProjectionRelation2d::PositiveLengthIntersection &&
                    Contains(box, path) && Intersects(box, path) && polygonToleranceAvailable &&
                    searchCandidateToleranceAvailable && polygonOffsetToleranceAvailable &&
                    primitiveOffsetToleranceAvailable && segmentParameterAvailable && shortProjectionAvailable &&

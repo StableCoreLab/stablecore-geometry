@@ -13,6 +13,7 @@ namespace Geometry { struct SCSearchPolyDiagnostics2d; }
 #include "Brep/MeshOps.h"
 #include "Brep/MeshRepair.h"
 #include "Brep/PolyhedronBody.h"
+#include "Brep/SCConvexPolyhedron3d.h"
 #include "Brep/PolyhedronFace3d.h"
 #include "Brep/PolyhedronLoop3d.h"
 #include "Brep/SCBrepBody.h"
@@ -43,6 +44,12 @@ constexpr bool HasGeometryResultContract =
     std::is_same_v<decltype(T::evidence), Geometry::SCGeometryEvidenceStatus> &&
     offsetof(T,state)<offsetof(T,payloadValid) &&
     offsetof(T,payloadValid)<offsetof(T,payload) && offsetof(T,payload)<offsetof(T,evidence);
+
+template <typename T>
+constexpr bool HasGeometryRelationResultContract =
+    std::is_same_v<decltype(T::status), Geometry::SCGeometryRelationStatus> &&
+    std::is_same_v<decltype(T::payloadValid), bool> &&
+    std::is_same_v<decltype(T::evidence), Geometry::SCGeometryEvidenceStatus>;
 #include "Core/GeometryTypes.h"
 #include "Core/GeometryTypesFwd.h"
 #include "Core/GeometryTypesPrimitives.h"
@@ -61,6 +68,9 @@ constexpr bool HasGeometryResultContract =
 #include "Core/Snap3d.h"
 #include "Core/Tangent.h"
 #include "Core/Transform.h"
+#include "Core/Transform3d.h"
+#include "Core/QueryVolume3d.h"
+#include "Core/GeometryCapabilities.h"
 #include "Core/Triangulation.h"
 #include "Core/Validation.h"
 #include "Export/GeometryExport.h"
@@ -156,3 +166,7 @@ static_assert(HasGeometryResultContract<Geometry::SCTriangleMeshProjection3dWith
 static_assert(HasGeometryResultContract<Geometry::SCPointContainment3dWithStatus>);
 static_assert(HasGeometryResultContract<Geometry::SCPointPlaneSide3dWithStatus>);
 static_assert(HasGeometryResultContract<Geometry::SCDistanceResult3dWithStatus>);
+
+static_assert(HasGeometryResultContract<Geometry::SCVectorRotationResult3d>);
+static_assert(HasGeometryRelationResultContract<Geometry::SCFiniteOrthographicQueryVolumeResult3d>);
+static_assert(HasGeometryRelationResultContract<Geometry::SCGeometryRelationResult3d>);

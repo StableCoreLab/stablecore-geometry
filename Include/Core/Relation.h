@@ -1,5 +1,7 @@
 #pragma once
 
+#include <vector>
+
 #include "Core/GeometryEvidence.h"
 
 #include "Types/Geometry2d/SCPoint2.h"
@@ -176,5 +178,4 @@ namespace Geometry
                                       const SCLineSegment2d& second,
                                       const SCParallelSegmentProjectionTolerance2d& tolerance);
 }  // namespace Geometry
-
 

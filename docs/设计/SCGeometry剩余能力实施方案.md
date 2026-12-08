@@ -175,7 +175,7 @@ RelateTriangleMeshToConvexVolumeWithStatus(
 
 构造入口按以下顺序处理：
 
-1. 先检查 `tolerance.IsValid()`，再检查八个点有限，拒绝空体、重复点和不可表示的坐标。
+1. 先检查 `tolerance.IsValid()`，再检查八个点有限，拒绝空体、重复点和不可表示的坐标。G-11 还要求 `0 <= tolerance.angleEpsilon < 1`，否则返回 `InvalidInput`；该上限用于保证方向比较和候选轴去重保持可证明的余弦阈值。
 2. 检查近、远平面各自是非退化正交矩形：相邻边互相垂直，对边平行且长度一致；正交、平行和方向夹角比较统一使用 `angleEpsilon`，边长和端点距离比较使用 `distanceEpsilon`。近远对应边方向用 `angleEpsilon`、长度用 `distanceEpsilon` 验证一致。四条近远对应的深度边必须有限、长度和相互差异按 `distanceEpsilon` 验证，且不能退化。
 3. 检查深度边按 `angleEpsilon` 垂直于近、远平面，远平面必须是近平面沿同一深度方向的正向平移，四个对应位移的方向按 `angleEpsilon`、长度和分量按 `distanceEpsilon` 验证一致；跨度必须大于 `distanceEpsilon`，近平面与远平面不能交换或重合。计算六个边界平面并统一为“体内满足半空间”的方向。
 4. 检查六个面构成闭合凸体：每个顶点满足全部半空间，所有面法向非零，面面积严格大于 `distanceEpsilon * distanceEpsilon`、体积严格大于 `distanceEpsilon * distanceEpsilon * distanceEpsilon`，且不存在自交或凹陷；这些乘积或相关比较发生溢出、下溢或无法证明时返回 `Incomplete`。

@@ -123,6 +123,7 @@ set(SCGEOMETRY_HEADERS
     Brep/MeshOps.h
     Brep/MeshRepair.h
     Brep/PolyhedronBody.h
+    Brep/SCConvexPolyhedron3d.h
     Brep/PolyhedronFace3d.h
     Brep/PolyhedronLoop3d.h
     Brep/SCBrepBody.h
@@ -175,6 +176,9 @@ set(SCGEOMETRY_HEADERS
     Core/Snap3d.h
     Core/Tangent.h
     Core/Transform.h
+    Core/Transform3d.h
+    Core/QueryVolume3d.h
+    Core/GeometryCapabilities.h
     Core/Triangulation.h
     Core/Validation.h
     Export/GeometryExport.h
@@ -287,6 +291,7 @@ list(TRANSFORM SCGEOMETRY_INTERNAL_HEADERS PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/
 
 set(SCGEOMETRY_SOURCES
     Brep/BrepConversion.cpp
+    Brep/SCConvexPolyhedron3d.cpp
     Brep/BrepEditing.cpp
     Brep/MeshOps.cpp
     Brep/Tessellation.cpp
@@ -333,6 +338,9 @@ set(SCGEOMETRY_SOURCES
     Core/Snap3d.cpp
     Core/Tangent.cpp
     Core/Transform.cpp
+    Core/Transform3d.cpp
+    Core/QueryVolume3d.cpp
+    Core/GeometryCapabilities.cpp
     Core/Triangulation.cpp
     Core/Validation.cpp
     Core/Detail/CurveArrangement2d.cpp
