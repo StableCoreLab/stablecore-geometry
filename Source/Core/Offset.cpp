@@ -995,13 +995,16 @@ namespace Geometry
             std::optional<SCLineSegment2d> connector{};
         };
 
-        [[nodiscard]] LineJoinResult JoinLineOffsetSegments(SCLineSegment2d& previous,
-                                                             SCLineSegment2d& current,
-                                                             const SCPoint2d& sourceVertex,
-                                                             double previousDistance,
-                                                             double nextDistance,
-                                                             const SCOffsetOptions2d& options,
-                                                             double epsilon)
+        [[nodiscard]] LineJoinResult JoinLineOffsetSegments(
+            SCLineSegment2d& previous,
+            SCLineSegment2d& current,
+            const SCLineSegment2d& previousSupport,
+            const SCLineSegment2d& currentSupport,
+            const SCPoint2d& sourceVertex,
+            double previousDistance,
+            double nextDistance,
+            const SCOffsetOptions2d& options,
+            double epsilon)
         {
             const SCPoint2d previousEnd = previous.endPoint;
             const SCPoint2d currentStart = current.startPoint;
@@ -1012,10 +1015,10 @@ namespace Geometry
             }
 
             bool intersectionSuccess = false;
-            const SCPoint2d joined = IntersectLines(previous.startPoint,
-                                                     previous.endPoint - previous.startPoint,
-                                                     current.startPoint,
-                                                     current.endPoint - current.startPoint,
+            const SCPoint2d joined = IntersectLines(previousSupport.startPoint,
+                                                     previousSupport.endPoint - previousSupport.startPoint,
+                                                     currentSupport.startPoint,
+                                                     currentSupport.endPoint - currentSupport.startPoint,
                                                      intersectionSuccess,
                                                      epsilon);
             const double maxJoinDistance = JoinDistanceLimit(previousDistance, nextDistance, options);
@@ -1029,8 +1032,10 @@ namespace Geometry
 
             if (std::abs(previousDistance - nextDistance) <= epsilon)
             {
-                const SCVector2d previousNormal = LeftNormal(previous.endPoint - previous.startPoint, epsilon);
-                const SCVector2d currentNormal = LeftNormal(current.endPoint - current.startPoint, epsilon);
+                const SCVector2d previousNormal = LeftNormal(
+                    previousSupport.endPoint - previousSupport.startPoint, epsilon);
+                const SCVector2d currentNormal = LeftNormal(
+                    currentSupport.endPoint - currentSupport.startPoint, epsilon);
                 const SCVector2d direction = BlendedNormalDirection(previousNormal, currentNormal);
                 const double fallbackDistance = std::copysign(
                     std::min(std::abs(previousDistance), maxJoinDistance), previousDistance);
@@ -1083,6 +1088,7 @@ namespace Geometry
                 offsetSegments.push_back(offset);
             }
 
+            const std::vector<SCLineSegment2d> supportSegments = offsetSegments;
             std::vector<std::optional<SCLineSegment2d>> connectors(segmentCount);
             for (std::size_t vertexIndex = 0; vertexIndex < segmentCount; ++vertexIndex)
             {
@@ -1090,6 +1096,8 @@ namespace Geometry
                 const LineJoinResult join = JoinLineOffsetSegments(
                     offsetSegments[previousIndex],
                     offsetSegments[vertexIndex],
+                    supportSegments[previousIndex],
+                    supportSegments[vertexIndex],
                     ring.VertexAt(vertexIndex),
                     effectiveDistances[previousIndex],
                     effectiveDistances[vertexIndex],
@@ -1176,6 +1184,15 @@ namespace Geometry
                 }
             }
 
+            std::vector<std::optional<SCLineSegment2d>> lineSupports(segmentCount);
+            for (std::size_t segmentIndex = 0; segmentIndex < segmentCount; ++segmentIndex)
+            {
+                if (IsLineSegment(segments[segmentIndex]))
+                {
+                    lineSupports[segmentIndex] = static_cast<const SCLineSegment2d&>(*segments[segmentIndex]);
+                }
+            }
+
             std::vector<std::optional<SCLineSegment2d>> connectors(segmentCount);
             for (std::size_t vertexIndex = 0; vertexIndex < segmentCount; ++vertexIndex)
             {
@@ -1184,11 +1201,17 @@ namespace Geometry
                 const std::shared_ptr<ISCSegment2d>& current = segments[vertexIndex];
                 if (IsLineSegment(previous) && IsLineSegment(current))
                 {
+                    if (!lineSupports[previousIndex].has_value() || !lineSupports[vertexIndex].has_value())
+                    {
+                        return EmptyClosedPolyline();
+                    }
                     SCLineSegment2d previousLine = static_cast<const SCLineSegment2d&>(*previous);
                     SCLineSegment2d currentLine = static_cast<const SCLineSegment2d&>(*current);
                     const LineJoinResult join = JoinLineOffsetSegments(
                         previousLine,
                         currentLine,
+                        *lineSupports[previousIndex],
+                        *lineSupports[vertexIndex],
                         ring.VertexAt(vertexIndex),
                         effectiveDistances[previousIndex],
                         effectiveDistances[vertexIndex],
