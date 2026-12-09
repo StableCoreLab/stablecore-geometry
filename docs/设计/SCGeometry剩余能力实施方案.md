@@ -1,8 +1,10 @@
-# SCGeometry 剩余能力实施方案
+# SCGeometry G-10 与 G-11 实施方案
+
+> 本文保留 G-10、G-11 的实施阶段设计。两项 Geometry 能力已实现，Quantity 接入仍待完成。当前待交付能力见 [G-12 曲线与多边形区域裁剪实施方案](SCGeometry-G12曲线区域裁剪实施方案.md)。
 
 ## 1. 适用范围
 
-本文承接 `D:\code\stablecore\Quantity\Docs\Design\Geometry\SCGeometry能力差距需求.md`，只保留当前 Geometry 尚未实现的能力：
+本文承接 `D:\code\stablecore\Quantity\Docs\Design\Geometry\SCGeometry能力差距需求.md`，记录下列能力的原实施方案：
 
 - G-10：三维单位轴-角旋转；
 - G-11：有限正交查询体与三角网格关系。
