@@ -18,6 +18,7 @@
 #include "Brep/Tessellation.h"
 #include "Core/ArcOps3d.h"
 #include "Core/CadGeometry.h"
+#include "Core/CurveRegionClip.h"
 #include "Core/ArcConstruction2d.h"
 #include "Core/AxisOps.h"
 #include "Core/BodyBoolean.h"

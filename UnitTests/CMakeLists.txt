@@ -71,6 +71,7 @@ set(SCGEOMETRY_CAPABILITY_TEST_SOURCES
     Capabilities/Geometry3d/TestCurveCurveIntersection3d.cpp
     Capabilities/Geometry3d/TestCurveSampling3d.cpp
     Capabilities/Geometry3d/TestCurveDepthClipping3d.cpp
+    Capabilities/Geometry3d/TestCurveRegionClip.cpp
     Capabilities/Geometry3d/TestBodyBooleanPolyhedron3d.cpp
     Capabilities/Geometry3d/TestBodyBooleanRotated3d.cpp
     Capabilities/Geometry3d/TestBodyBooleanBrep3d.cpp

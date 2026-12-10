@@ -142,6 +142,7 @@ set(SCGEOMETRY_HEADERS
     Core/BodyBoolean.h
     Core/Boolean.h
     Core/CadGeometry.h
+    Core/CurveRegionClip.h
     Core/CadGeometryTypes.h
     Core/Editing.h
     Core/Geometry2dResults.h
@@ -256,6 +257,7 @@ set(SCGEOMETRY_INTERNAL_HEADERS
     Core/Detail/BrepFaceRegion.h
     Core/Detail/CheckedSegmentIntersection2d.h
     Core/Detail/CurveArrangement2d.h
+    Core/Detail/CurveRegionNumerics.h
     Core/Detail/CurveOnSurfaceNumerics.h
     Core/Detail/LineFaceHits.h
     Core/Detail/ParametricSeeds.h
@@ -300,6 +302,7 @@ set(SCGEOMETRY_SOURCES
     Core/AxisOps.cpp
     Core/BodyBoolean.cpp
     Core/CadGeometry.cpp
+    Core/CurveRegionClip.cpp
     Core/Boolean.cpp
     Core/Editing.cpp
     Core/GeometryEvidence3d.cpp

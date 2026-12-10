@@ -30,6 +30,49 @@ int main()
     const auto curveIntersections = IntersectCurvesWithStatus(
         cadLine, cadLine.ParameterRange(), crossLine, crossLine.ParameterRange(), SCGeometryTolerance3d{});
     const auto cadCurve = SCCadCurve3d::FromLineCurve(cadLine);
+    const auto clipCapabilities = GetCurveRegionClipCapabilities();
+    const auto clipMapping = BuildCurveToClipMappingWithStatus({}, {}, {}, {1, 0, 0}, {0, 1, 0});
+    if (clipMapping.state != SCGeometryOperationState::HasResult || !clipMapping.payloadValid ||
+        clipMapping.payload.linear.m00 != 1 || clipMapping.payload.linear.m11 != 1 ||
+        clipMapping.payload.linear.m22 != 0) return 36;
+    const auto clipDistance = BoundCurveClipDistanceWithStatus({}, 0.5);
+    if (clipDistance.state != SCGeometryOperationState::HasResult || !clipDistance.payloadValid ||
+        clipDistance.distanceUpperBound != 0.5) return 37;
+    SCCurveClipRegion3d clipRegion{};
+    clipRegion.rings = {{{0, -1}, {1, -1}, {1, 1}, {0, 1}}};
+    const auto exportedClip = VerifyExportedClipPolygonWithStatus({}, {}, {}, {1, 0, 0}, {0, 1, 0},
+        clipRegion.rings, clipRegion.rings, false, false, false);
+    if (!exportedClip.payloadValid || !exportedClip.value) return 38;
+    const std::array clipRegions{clipRegion};
+    const auto exactClip = ClipCurveToPolygonRegionsWithStatus(cadCurve, {-1, 1}, clipRegions);
+    const auto emptyClip = ClipCurveToPolygonRegionsWithStatus(cadCurve, {-1, -0.5}, clipRegions);
+    const auto weightedLine = SCCadCurve3d::FromLineCurve(
+        SCLineCurve3d::FromLine(SCLine3d{{-1, 0, 0}, {3, 0, 0}}, {0, 1}));
+    const auto approximateClip = ClipCurveToPolygonRegionsWithStatus(weightedLine, {0, 1}, clipRegions);
+    if (!clipCapabilities.line || !clipCapabilities.arc || !clipCapabilities.affineConic ||
+        !clipCapabilities.nonPeriodicContinuousDegreeOneRationalNurbs ||
+        exactClip.state != SCGeometryOperationState::HasResult || !exactClip.payloadValid ||
+        exactClip.payload.quality != SCGeometryResultQuality::Exact ||
+        exactClip.payload.visibleIntervals.size() != 1 || exactClip.payload.visibleIntervals.front().min != 0 ||
+        !exactClip.payload.uncertainIntervals.empty() ||
+        emptyClip.state != SCGeometryOperationState::NoResult || !emptyClip.payloadValid ||
+        emptyClip.evidence.negativeCompleteness != SCGeometryEvidenceState::Verified ||
+        approximateClip.state != SCGeometryOperationState::HasResult || !approximateClip.payloadValid ||
+        approximateClip.payload.quality != SCGeometryResultQuality::VerifiedApproximation ||
+        approximateClip.payload.uncertainIntervals.size() != 2) return 35;
+    const auto mappingCheck = VerifyCurveToClipMappingWithStatus({}, {}, clipMapping.payload);
+    const auto planeMappingCheck = VerifyCurveToClipMappingWithStatus({}, {}, {}, {1, 0, 0}, {0, 1, 0},
+        clipMapping.payload);
+    const auto adaptedLine = SCLineCurve3d::FromLine(SCLine3d{{0, 0, 0}, {1, 0, 0}}, {0, 1});
+    const auto endpointCheck = VerifyCadLineEndpointsWithStatus({0, 0, 0}, {1, 0, 0}, adaptedLine);
+    const auto pointCheck = ClassifyPointInClipStackWithStatus({0, 0, 0}, clipRegions);
+    for (const auto& check : {mappingCheck, planeMappingCheck, endpointCheck, pointCheck})
+        if (check.state != SCGeometryOperationState::HasResult || !check.payloadValid || !check.value) return 39;
+    const auto nearest = ProjectPointToCurveClipIntervalsWithStatus(cadLine, SCTransform3d::Identity(),
+        {0.5, 1, 0}, exactClip.payload.visibleIntervals);
+    if (nearest.state != SCGeometryOperationState::HasResult || !nearest.payloadValid ||
+        !nearest.payload.attained || nearest.payload.parameter != 0.5 ||
+        nearest.payload.minimumDistanceSquaredUpperBound != 1.0) return 40;
     const auto cadBounds = BoundsWithStatus(cadCurve, {-0.5, 0.5});
     const auto cadSamples = SampleCurve(cadCurve, {-0.5, 0.5}, 0.0, 2);
     const auto transformedView = TransformCurveParameterRangeWithStatus(
