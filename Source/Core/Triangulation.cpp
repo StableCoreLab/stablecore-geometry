@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "Core/Relation.h"
+#include "Detail/TriangulationBudget.h"
 #include "Support/Geometry2d/Predicate2.h"
 
 namespace Geometry
@@ -334,5 +335,113 @@ namespace Geometry
                          contour[remaining[1]].point) <= tolerance) return std::nullopt;
         result.push_back(last);
         return result.size() == contour.size() - 2 ? std::optional<std::vector<SCTriangleIndex3>>(std::move(result)) : std::nullopt;
+    }
+
+    namespace Detail
+    {
+        std::optional<std::vector<SCTriangleIndex3>> TriangulateWithBudget(
+            const SCPolygon2d& polygon, double tolerance, GeometryWorkBudget& budget, bool& budgetExceeded)
+        {
+            budgetExceeded = false;
+            if (!std::isfinite(tolerance) || tolerance < 0.0 || polygon.HoleCount() != 0) return std::nullopt;
+            const SCPolyline2d ring = polygon.OuterRing();
+            if (!ring.IsClosed() || ring.VertexCount() < 3 || ring.SegmentCount() != ring.VertexCount())
+                return std::nullopt;
+
+            const auto charge = [&]() {
+                if (budget.Consume()) return true;
+                budgetExceeded = true;
+                return false;
+            };
+            double twiceArea = 0.0;
+            for (std::size_t i = 0; i < ring.VertexCount(); ++i)
+            {
+                if (!charge()) return std::nullopt;
+                const SCPoint2d a = ring.VertexAt(i);
+                const SCPoint2d b = ring.VertexAt((i + 1) % ring.VertexCount());
+                twiceArea += a.x * b.y - b.x * a.y;
+            }
+
+            std::vector<Node> contour;
+            contour.reserve(ring.VertexCount());
+            const bool reversed = twiceArea < 0.0;
+            for (std::size_t i = 0; i < ring.VertexCount(); ++i)
+            {
+                if (!charge()) return std::nullopt;
+                const std::size_t source = reversed ? ring.VertexCount() - 1 - i : i;
+                contour.push_back({ring.VertexAt(source), source});
+            }
+
+            std::vector<std::size_t> remaining;
+            remaining.reserve(contour.size());
+            for (std::size_t i = 0; i < contour.size(); ++i)
+            {
+                if (!charge()) return std::nullopt;
+                remaining.push_back(i);
+            }
+
+            std::vector<SCTriangleIndex3> result;
+            result.reserve(contour.size() - 2);
+            while (remaining.size() > 3)
+            {
+                bool clipped = false;
+                for (std::size_t i = 0; i < remaining.size(); ++i)
+                {
+                    if (!charge()) return std::nullopt;
+                    const std::size_t count = remaining.size();
+                    const std::size_t p = remaining[(i + count - 1) % count];
+                    const std::size_t c = remaining[i];
+                    const std::size_t n = remaining[(i + 1) % count];
+                    const SCPoint2d& a = contour[p].point;
+                    const SCPoint2d& b = contour[c].point;
+                    const SCPoint2d& d = contour[n].point;
+                    if (!charge()) return std::nullopt;
+                    if (a.AlmostEquals(b, tolerance)) continue;
+                    if (!charge()) return std::nullopt;
+                    if (b.AlmostEquals(d, tolerance)) continue;
+                    if (!charge()) return std::nullopt;
+                    if (a.AlmostEquals(d, tolerance)) continue;
+                    if (!charge()) return std::nullopt;
+                    if (SideDistance(d, a, b) <= tolerance) continue;
+
+                    bool containsVertex = false;
+                    for (const std::size_t candidate : remaining)
+                    {
+                        if (!charge()) return std::nullopt;
+                        if (candidate == p || candidate == c || candidate == n ||
+                            contour[candidate].index == contour[p].index ||
+                            contour[candidate].index == contour[c].index ||
+                            contour[candidate].index == contour[n].index) continue;
+                        if (!charge()) return std::nullopt;
+                        if (InTriangle(contour[candidate].point, a, b, d, tolerance))
+                        {
+                            containsVertex = true;
+                            break;
+                        }
+                    }
+                    if (containsVertex) continue;
+
+                    if (!charge()) return std::nullopt;
+                    result.push_back(SCTriangleIndex3{{contour[p].index, contour[c].index, contour[n].index}});
+                    remaining.erase(remaining.begin() + static_cast<std::ptrdiff_t>(i));
+                    clipped = true;
+                    break;
+                }
+                if (!clipped) return std::nullopt;
+            }
+            if (remaining.size() != 3) return std::nullopt;
+            const SCTriangleIndex3 last{{contour[remaining[0]].index,
+                                         contour[remaining[1]].index,
+                                         contour[remaining[2]].index}};
+            if (last.indices[0] == last.indices[1] || last.indices[1] == last.indices[2] ||
+                last.indices[0] == last.indices[2]) return std::nullopt;
+            if (!charge()) return std::nullopt;
+            if (SideDistance(contour[remaining[2]].point, contour[remaining[0]].point,
+                             contour[remaining[1]].point) <= tolerance) return std::nullopt;
+            if (!charge()) return std::nullopt;
+            result.push_back(last);
+            if (result.size() != contour.size() - 2) return std::nullopt;
+            return result;
+        }
     }
 }  // namespace Geometry

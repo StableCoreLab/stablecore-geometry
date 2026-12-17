@@ -161,6 +161,7 @@ set(SCGEOMETRY_HEADERS
     Core/Metrics.h
     Core/Offset.h
     Core/PathGeometry.h
+    Core/PairedPolygonMesh3d.h
     Core/PlaneOps.h
     Core/PointOps.h
     Core/PolygonRelation2d.h
@@ -254,10 +255,12 @@ list(TRANSFORM SCGEOMETRY_HEADERS PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/Include/"
 
 set(SCGEOMETRY_INTERNAL_HEADERS
     Brep/LoopGeometry.h
+    Brep/MeshOpsBudget.h
     Core/Detail/BrepFaceRegion.h
     Core/Detail/CheckedSegmentIntersection2d.h
     Core/Detail/CurveArrangement2d.h
     Core/Detail/CurveRegionNumerics.h
+    Core/Detail/PairedPolygonMeshTestAccess.h
     Core/Detail/CurveOnSurfaceNumerics.h
     Core/Detail/LineFaceHits.h
     Core/Detail/ParametricSeeds.h
@@ -270,6 +273,7 @@ set(SCGEOMETRY_INTERNAL_HEADERS
     Core/Detail/SegmentSubdivision2d.h
     Core/Detail/SurfaceProjectionSolver.h
     Core/Detail/TriangulateContours2d.h
+    Core/Detail/TriangulationBudget.h
     Detail/AffinePlaneGeometry.h
     Detail/AffineConicNumerics.h
     Detail/NurbsBezier.h
@@ -280,6 +284,7 @@ set(SCGEOMETRY_INTERNAL_HEADERS
     Detail/DirectedEdgeFans2d.h
     Detail/ClosedShapeSampling2d.h
     Detail/GeometryContainerOps.h
+    Detail/GeometryWorkBudget.h
     Detail/NurbsBasis.h
     Detail/PolylineRing2d.h
     Detail/RingIntegral2d.h
@@ -317,6 +322,7 @@ set(SCGEOMETRY_SOURCES
     Core/Metrics.cpp
     Core/Offset.cpp
     Core/PathGeometry.cpp
+    Core/PairedPolygonMesh3d.cpp
     Core/PlaneCurveRoots.cpp
     Core/PlaneOps.cpp
     Core/PointOps.cpp
@@ -429,6 +435,7 @@ set_target_properties(${SCGEOMETRY_TARGET} PROPERTIES
 # 测试配置
 # -------------------
 if (SCGEOMETRY_BUILD_TESTS)
+    target_compile_definitions(${SCGEOMETRY_TARGET} PRIVATE SCGEOMETRY_ENABLE_TEST_ACCESS)
 
     # 尝试查找系统或已安装 GTest
     find_package(GTest CONFIG QUIET)

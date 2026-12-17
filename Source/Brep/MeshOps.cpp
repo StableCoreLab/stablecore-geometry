@@ -1,10 +1,12 @@
 #include "Brep/MeshOps.h"
+#include "MeshOpsBudget.h"
 
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <unordered_map>
 
 #include "../Detail/TriangleEdges3d.h"
@@ -488,6 +490,188 @@ namespace Geometry
     std::vector<MeshShell3d> ComputeMeshShells(const TriangleMesh& mesh)
     {
         return ComputeMeshShells(mesh, Geometry::kDefaultEpsilon);
+    }
+
+    namespace Detail
+    {
+        BudgetedMeshTopologyState ValidateClosedOrientedConnectedMeshWithBudget(
+            const TriangleMesh& mesh, GeometryWorkBudget& budget)
+        {
+            struct EdgeUse
+            {
+                std::size_t first{};
+                std::size_t second{};
+                std::size_t triangle{};
+                bool forward{};
+            };
+            const auto charge = [&](std::size_t units = 1) { return budget.Consume(units); };
+            const auto& triangles = mesh.Triangles();
+            std::vector<EdgeUse> edges;
+            if (triangles.size() > std::numeric_limits<std::size_t>::max() / 3)
+                return BudgetedMeshTopologyState::Invalid;
+            edges.reserve(triangles.size() * 3);
+            for (std::size_t ti = 0; ti < triangles.size(); ++ti)
+            {
+                const auto& tri = triangles[ti];
+                for (std::size_t ei = 0; ei < 3; ++ei)
+                {
+                    if (!charge()) return BudgetedMeshTopologyState::BudgetExceeded;
+                    const std::size_t a = tri[ei];
+                    const std::size_t b = tri[(ei + 1) % 3];
+                    edges.push_back({std::min(a, b), std::max(a, b), ti, a < b});
+                }
+            }
+            const auto less = [](const EdgeUse& a, const EdgeUse& b) {
+                if (a.first != b.first) return a.first < b.first;
+                if (a.second != b.second) return a.second < b.second;
+                if (a.triangle != b.triangle) return a.triangle < b.triangle;
+                return a.forward < b.forward;
+            };
+            std::vector<EdgeUse> temporary(edges.size());
+            for (std::size_t width = 1; width < edges.size();)
+            {
+                for (std::size_t begin = 0; begin < edges.size();)
+                {
+                    const std::size_t middle = begin + std::min(width, edges.size() - begin);
+                    const std::size_t end = middle + std::min(width, edges.size() - middle);
+                    std::size_t left = begin, right = middle, out = begin;
+                    while (left < middle || right < end)
+                    {
+                        if (!charge()) return BudgetedMeshTopologyState::BudgetExceeded;
+                        const bool takeLeft = right == end || (left < middle && less(edges[left], edges[right]));
+                        if (takeLeft) temporary[out++] = edges[left++];
+                        else temporary[out++] = edges[right++];
+                    }
+                    begin = end;
+                }
+                edges.swap(temporary);
+                if (width > edges.size() / 2) break;
+                width *= 2;
+            }
+
+            std::vector<std::vector<std::size_t>> neighbors(triangles.size());
+            for (std::size_t i = 0; i < edges.size();)
+            {
+                if (!charge()) return BudgetedMeshTopologyState::BudgetExceeded;
+                std::size_t end = i + 1;
+                while (end < edges.size() && edges[end].first == edges[i].first &&
+                       edges[end].second == edges[i].second)
+                {
+                    if (!charge()) return BudgetedMeshTopologyState::BudgetExceeded;
+                    ++end;
+                }
+                if (end - i != 2 || edges[i].triangle == edges[i + 1].triangle ||
+                    edges[i].forward == edges[i + 1].forward)
+                    return BudgetedMeshTopologyState::Invalid;
+                if (!charge()) return BudgetedMeshTopologyState::BudgetExceeded;
+                neighbors[edges[i].triangle].push_back(edges[i + 1].triangle);
+                if (!charge()) return BudgetedMeshTopologyState::BudgetExceeded;
+                neighbors[edges[i + 1].triangle].push_back(edges[i].triangle);
+                i = end;
+            }
+
+            if (triangles.empty()) return BudgetedMeshTopologyState::Invalid;
+            std::vector<std::vector<std::array<std::size_t, 2>>> vertexLinks(mesh.VertexCount());
+            std::vector<bool> referenced(mesh.VertexCount(), false);
+            for (const auto& tri : triangles)
+            {
+                for (std::size_t corner = 0; corner < 3; ++corner)
+                {
+                    if (!charge()) return BudgetedMeshTopologyState::BudgetExceeded;
+                    const std::size_t vertex = tri[corner];
+                    if (vertex >= mesh.VertexCount()) return BudgetedMeshTopologyState::Invalid;
+                    referenced[vertex] = true;
+                    vertexLinks[vertex].push_back({tri[(corner + 1) % 3], tri[(corner + 2) % 3]});
+                }
+            }
+            for (std::size_t vertex = 0; vertex < vertexLinks.size(); ++vertex)
+            {
+                if (!referenced[vertex] || vertexLinks[vertex].empty())
+                    return BudgetedMeshTopologyState::Invalid;
+                std::vector<std::size_t> linkNeighbors;
+                for (const auto& linkEdge : vertexLinks[vertex])
+                {
+                    if (!charge(2)) return BudgetedMeshTopologyState::BudgetExceeded;
+                    linkNeighbors.push_back(linkEdge[0]);
+                    linkNeighbors.push_back(linkEdge[1]);
+                }
+                for (std::size_t i = 1; i < linkNeighbors.size(); ++i)
+                {
+                    const std::size_t value = linkNeighbors[i];
+                    std::size_t position = i;
+                    while (position > 0)
+                    {
+                        if (!charge()) return BudgetedMeshTopologyState::BudgetExceeded;
+                        if (linkNeighbors[position - 1] <= value) break;
+                        if (!charge()) return BudgetedMeshTopologyState::BudgetExceeded;
+                        linkNeighbors[position] = linkNeighbors[position - 1];
+                        --position;
+                    }
+                    linkNeighbors[position] = value;
+                }
+                for (std::size_t i = 0; i < linkNeighbors.size();)
+                {
+                    if (!charge()) return BudgetedMeshTopologyState::BudgetExceeded;
+                    std::size_t end = i + 1;
+                    while (end < linkNeighbors.size() && linkNeighbors[end] == linkNeighbors[i])
+                    {
+                        if (!charge()) return BudgetedMeshTopologyState::BudgetExceeded;
+                        ++end;
+                    }
+                    if (end - i != 2) return BudgetedMeshTopologyState::Invalid;
+                    i = end;
+                }
+                std::vector<std::size_t> linkStack{vertexLinks[vertex].front()[0]};
+                std::vector<std::size_t> linkVisited;
+                while (!linkStack.empty())
+                {
+                    if (!charge()) return BudgetedMeshTopologyState::BudgetExceeded;
+                    const std::size_t current = linkStack.back();
+                    linkStack.pop_back();
+                    bool wasVisited = false;
+                    for (const std::size_t seen : linkVisited)
+                    {
+                        if (!charge()) return BudgetedMeshTopologyState::BudgetExceeded;
+                        if (seen == current) { wasVisited = true; break; }
+                    }
+                    if (wasVisited) continue;
+                    linkVisited.push_back(current);
+                    for (const auto& linkEdge : vertexLinks[vertex])
+                    {
+                        if (!charge()) return BudgetedMeshTopologyState::BudgetExceeded;
+                        if (linkEdge[0] == current) linkStack.push_back(linkEdge[1]);
+                        else if (linkEdge[1] == current) linkStack.push_back(linkEdge[0]);
+                    }
+                }
+                if (linkVisited.size() * 2 != linkNeighbors.size())
+                    return BudgetedMeshTopologyState::Invalid;
+            }
+            std::vector<bool> visited(triangles.size(), false);
+            std::vector<std::size_t> stack;
+            stack.reserve(triangles.size());
+            if (!charge()) return BudgetedMeshTopologyState::BudgetExceeded;
+            visited[0] = true;
+            stack.push_back(0);
+            std::size_t visitedCount = 0;
+            while (!stack.empty())
+            {
+                if (!charge()) return BudgetedMeshTopologyState::BudgetExceeded;
+                const std::size_t current = stack.back();
+                stack.pop_back();
+                ++visitedCount;
+                for (const std::size_t adjacent : neighbors[current])
+                {
+                    if (!charge()) return BudgetedMeshTopologyState::BudgetExceeded;
+                    if (!visited[adjacent])
+                    {
+                        visited[adjacent] = true;
+                        stack.push_back(adjacent);
+                    }
+                }
+            }
+            return visitedCount == triangles.size() ? BudgetedMeshTopologyState::Valid
+                                                    : BudgetedMeshTopologyState::Invalid;
+        }
     }
 
     std::vector<MeshShell3d> ComputeMeshShells(const TriangleMesh& mesh, double eps)

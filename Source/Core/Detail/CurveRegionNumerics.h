@@ -8,6 +8,8 @@
 #include <utility>
 #include <vector>
 
+#include "../../Detail/GeometryWorkBudget.h"
+
 namespace Geometry::Detail::CurveRegionNumerics
 {
     static_assert(sizeof(double) == sizeof(std::uint64_t) && std::numeric_limits<double>::is_iec559 &&
@@ -20,14 +22,24 @@ namespace Geometry::Detail::CurveRegionNumerics
     {
     public:
         explicit WorkBudget(std::size_t remaining) : remaining_(remaining) {}
+        explicit WorkBudget(GeometryWorkBudget& shared) : shared_(&shared) {}
         void Spend(std::size_t amount = 1)
         {
+            if (shared_)
+            {
+                if (!shared_->Consume(amount)) throw BudgetExhausted{};
+                return;
+            }
             if (amount > remaining_) throw BudgetExhausted{};
             remaining_ -= amount;
         }
-        [[nodiscard]] std::size_t Remaining() const noexcept { return remaining_; }
+        [[nodiscard]] std::size_t Remaining() const noexcept
+        {
+            return shared_ ? shared_->Remaining() : remaining_;
+        }
     private:
-        std::size_t remaining_;
+        std::size_t remaining_{};
+        GeometryWorkBudget* shared_{};
     };
 
     inline constexpr std::size_t kMaxWords = 4096;

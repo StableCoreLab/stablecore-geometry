@@ -140,6 +140,7 @@ set(SCGEOMETRY_CAPABILITY_TEST_SOURCES
     Capabilities/Geometry3d/TestOffsetSurfaceEval3d.cpp
     Capabilities/Geometry3d/TestSectionRebuildCore3d.cpp
     Capabilities/Geometry3d/TestTriangleMeshCore3d.cpp
+    Capabilities/Geometry3d/TestPairedPolygonMesh3d.cpp
     Capabilities/Geometry3d/TestTransform3d.cpp
     Capabilities/Geometry3d/TestQueryVolume3d.cpp
 )
@@ -202,10 +203,13 @@ add_executable(${SCGEOMETRY_CAPABILITY_TESTS_TARGET}
     ${SCGEOMETRY_ROOT_DIR}/Source/Core/Detail/SegmentKernel2d.cpp
 )
 target_link_libraries(${SCGEOMETRY_CAPABILITY_TESTS_TARGET} PRIVATE ${SCGEOMETRY_TARGET} GTest::gtest GTest::gtest_main)
+target_compile_definitions(${SCGEOMETRY_CAPABILITY_TESTS_TARGET} PRIVATE SCGEOMETRY_ENABLE_TEST_ACCESS)
 if(BUILD_SHARED_LIBS)
     target_compile_definitions(${SCGEOMETRY_CAPABILITY_TESTS_TARGET} PRIVATE SCGEOMETRY_EXPECT_SHARED)
 endif()
-target_include_directories(${SCGEOMETRY_CAPABILITY_TESTS_TARGET} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_include_directories(${SCGEOMETRY_CAPABILITY_TESTS_TARGET} PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${SCGEOMETRY_ROOT_DIR}/Source)
 SCGeometryConfigureTarget(${SCGEOMETRY_CAPABILITY_TESTS_TARGET})
 SCGeometryConfigurePerformance(${SCGEOMETRY_CAPABILITY_TESTS_TARGET})
 SCCopyRuntimeDependenciesToTarget(${SCGEOMETRY_CAPABILITY_TESTS_TARGET} ${SCGEOMETRY_TARGET})
