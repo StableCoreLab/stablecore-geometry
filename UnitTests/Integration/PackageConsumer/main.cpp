@@ -12,6 +12,12 @@
 int main()
 {
     using namespace Geometry;
+    SCPartitionedPolygonMeshInput3d partitionedMeshInput;
+    partitionedMeshInput.planarVertices = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+    partitionedMeshInput.faces = {{{0, 1, 2, 3}, {1, 1, 1, 1}, {0, 0, 0, 0}}};
+    const auto partitionedMesh = BuildPartitionedPolygonTriangleMeshWithStatus(partitionedMeshInput);
+    if (partitionedMesh.state != SCPartitionedPolygonMeshState::HasResult ||
+        !partitionedMesh.payloadValid || partitionedMesh.failure != SCPartitionedPolygonMeshFailure::None) return 41;
     const auto cadCapabilities = GetCadGeometryCapabilities();
     const auto geometryCapabilities = GetGeometryCapabilities();
     const auto rotation = RotateVectorAroundAxisWithStatus({1.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, kPi * 0.5);

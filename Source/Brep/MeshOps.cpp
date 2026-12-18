@@ -670,7 +670,7 @@ namespace Geometry
                 }
             }
             return visitedCount == triangles.size() ? BudgetedMeshTopologyState::Valid
-                                                    : BudgetedMeshTopologyState::Invalid;
+                                                    : BudgetedMeshTopologyState::Disconnected;
         }
     }
 

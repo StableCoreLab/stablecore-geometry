@@ -17,6 +17,7 @@
 #endif
 
 #include "../Brep/MeshOpsBudget.h"
+#include "../Brep/MeshGeometryBudget.h"
 #include "Detail/TriangulationBudget.h"
 #include "Detail/CurveRegionNumerics.h"
 #include "../Detail/GeometryWorkBudget.h"
@@ -509,8 +510,17 @@ namespace Geometry
 
         TrianglePairState ExactTrianglePairRelation(const TriangleMesh& mesh,
             const TriangleMesh::TriangleIndices& first, const TriangleMesh::TriangleIndices& second,
-            Exact::WorkBudget& work)
+            Exact::WorkBudget& work,
+            const std::array<ExactPoint3, 3>* cachedFirst = nullptr,
+            const std::array<ExactPoint3, 3>* cachedSecond = nullptr)
         {
+            std::size_t sharedVertexCount = 0;
+            for (const auto a : first)
+                for (const auto b : second)
+                {
+                    work.Spend();
+                    if (a == b) ++sharedVertexCount;
+                }
             if (TriangleBoxesSeparated(mesh, first, second, work))
                 return TrianglePairState::SeparatedOrExpectedContact;
             std::vector<std::size_t> shared;
@@ -527,12 +537,25 @@ namespace Geometry
                             return TrianglePairState::UnexpectedContact;
                     }
                 }
-            std::array<ExactPoint3, 3> a{}, b{};
-            for (std::size_t i = 0; i < 3; ++i)
-            {
-                a[i] = ExactPoint(mesh.Vertices()[first[i]], work);
-                b[i] = ExactPoint(mesh.Vertices()[second[i]], work);
-            }
+            std::array<ExactPoint3, 3> generatedA{}, generatedB{};
+            if (!cachedFirst || !cachedSecond)
+                for (std::size_t i = 0; i < 3; ++i)
+                {
+                    if (!cachedFirst) generatedA[i] = ExactPoint(mesh.Vertices()[first[i]], work);
+                    if (!cachedSecond) generatedB[i] = ExactPoint(mesh.Vertices()[second[i]], work);
+                }
+            const auto& a = cachedFirst ? *cachedFirst : generatedA;
+            const auto& b = cachedSecond ? *cachedSecond : generatedB;
+            if (sharedVertexCount == 2)
+                for (std::size_t i = 0; i < 3; ++i)
+                    for (std::size_t j = 0; j < 3; ++j)
+                    {
+                        work.Spend(2);
+                        if (first[i] == second[(j + 1) % 3] &&
+                            first[(i + 1) % 3] == second[j] &&
+                            !ExactOrient3(a[0], a[1], a[2], b[(j + 2) % 3], work).Zero())
+                            return TrianglePairState::SeparatedOrExpectedContact;
+                    }
             std::array<Exact::Rat, 3> signsA{}, signsB{};
             bool bCoplanar = true, aCoplanar = true;
             for (std::size_t i = 0; i < 3; ++i)
@@ -667,6 +690,84 @@ namespace Geometry
             Exact::WorkBudget& work)
         {
             return ExactTrianglePairRelation(mesh, first, second, work);
+        }
+    }
+
+    namespace Detail
+    {
+        BudgetedMeshGeometryState ValidateMeshTriangleGeometryWithBudget(
+            const TriangleMesh& mesh, double distanceEpsilon, GeometryWorkBudget& budget)
+        {
+            if (!FloatingEnvironmentSupported()) return BudgetedMeshGeometryState::NoProof;
+            try
+            {
+                Exact::WorkBudget exactWork(budget);
+                for (const auto& triangle : mesh.Triangles())
+                {
+                    if (!budget.Consume(2)) return BudgetedMeshGeometryState::BudgetExceeded;
+                    if (triangle[0] >= mesh.VertexCount() || triangle[1] >= mesh.VertexCount() ||
+                        triangle[2] >= mesh.VertexCount()) return BudgetedMeshGeometryState::DegenerateFace;
+                    if (ExactTriangleDegenerate(mesh, triangle, distanceEpsilon, exactWork))
+                        return BudgetedMeshGeometryState::DegenerateFace;
+                }
+                return BudgetedMeshGeometryState::Valid;
+            }
+            catch (const Exact::BudgetExhausted&) { return BudgetedMeshGeometryState::BudgetExceeded; }
+            catch (const Exact::ProofUnavailable&) { return BudgetedMeshGeometryState::NoProof; }
+        }
+
+        BudgetedMeshGeometryState ValidateMeshSelfIntersectionsWithBudget(
+            const TriangleMesh& mesh, GeometryWorkBudget& budget)
+        {
+            if (!FloatingEnvironmentSupported()) return BudgetedMeshGeometryState::NoProof;
+            try
+            {
+                Exact::WorkBudget exactWork(budget);
+                std::vector<std::array<ExactPoint3, 3>> exactTriangles;
+                exactTriangles.reserve(mesh.TriangleCount());
+                for (const auto& triangle : mesh.Triangles())
+                {
+                    if (!budget.Consume()) return BudgetedMeshGeometryState::BudgetExceeded;
+                    std::array<ExactPoint3, 3> exactTriangle{};
+                    for (std::size_t corner = 0; corner < 3; ++corner)
+                        exactTriangle[corner] = ExactPoint(mesh.Vertices()[triangle[corner]], exactWork);
+                    exactTriangles.push_back(std::move(exactTriangle));
+                }
+                for (std::size_t i = 0; i < mesh.TriangleCount(); ++i)
+                    for (std::size_t j = i + 1; j < mesh.TriangleCount(); ++j)
+                    {
+                        if (!budget.Consume(2)) return BudgetedMeshGeometryState::BudgetExceeded;
+                        const auto relation = ExactTrianglePairRelation(
+                            mesh, mesh.Triangles()[i], mesh.Triangles()[j], exactWork,
+                            &exactTriangles[i], &exactTriangles[j]);
+                        if (relation == TrianglePairState::UnexpectedContact)
+                            return BudgetedMeshGeometryState::SelfIntersection;
+                        if (relation == TrianglePairState::Unknown)
+                            return BudgetedMeshGeometryState::NoProof;
+                    }
+                return BudgetedMeshGeometryState::Valid;
+            }
+            catch (const Exact::BudgetExhausted&) { return BudgetedMeshGeometryState::BudgetExceeded; }
+            catch (const Exact::ProofUnavailable&) { return BudgetedMeshGeometryState::NoProof; }
+        }
+
+        BudgetedMeshGeometryState ValidateMeshSignedVolumeWithBudget(
+            const TriangleMesh& mesh, GeometryWorkBudget& budget)
+        {
+            if (!FloatingEnvironmentSupported()) return BudgetedMeshGeometryState::NoProof;
+            if (mesh.VertexCount() == 0 || mesh.TriangleCount() == 0)
+                return BudgetedMeshGeometryState::DegenerateSolid;
+            try
+            {
+                Exact::WorkBudget exactWork(budget);
+                const auto reference = ExactPoint(mesh.Vertices().front(), exactWork);
+                const auto volume6 = ExactMeshVolume6(mesh, reference, exactWork);
+                if (volume6.Zero()) return BudgetedMeshGeometryState::DegenerateSolid;
+                return volume6.numerator.sign < 0 ? BudgetedMeshGeometryState::NegativeVolume
+                                                  : BudgetedMeshGeometryState::Valid;
+            }
+            catch (const Exact::BudgetExhausted&) { return BudgetedMeshGeometryState::BudgetExceeded; }
+            catch (const Exact::ProofUnavailable&) { return BudgetedMeshGeometryState::NoProof; }
         }
     }
 

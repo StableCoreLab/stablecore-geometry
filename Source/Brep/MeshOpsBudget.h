@@ -9,6 +9,7 @@ namespace Geometry::Detail
     {
         Valid,
         Invalid,
+        Disconnected,
         BudgetExceeded
     };
 

@@ -162,6 +162,7 @@ set(SCGEOMETRY_HEADERS
     Core/Offset.h
     Core/PathGeometry.h
     Core/PairedPolygonMesh3d.h
+    Core/PartitionedPolygonMesh3d.h
     Core/PlaneOps.h
     Core/PointOps.h
     Core/PolygonRelation2d.h
@@ -256,11 +257,13 @@ list(TRANSFORM SCGEOMETRY_HEADERS PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/Include/"
 set(SCGEOMETRY_INTERNAL_HEADERS
     Brep/LoopGeometry.h
     Brep/MeshOpsBudget.h
+    Brep/MeshGeometryBudget.h
     Core/Detail/BrepFaceRegion.h
     Core/Detail/CheckedSegmentIntersection2d.h
     Core/Detail/CurveArrangement2d.h
     Core/Detail/CurveRegionNumerics.h
     Core/Detail/PairedPolygonMeshTestAccess.h
+    Core/Detail/PartitionedPolygonMeshTestAccess.h
     Core/Detail/CurveOnSurfaceNumerics.h
     Core/Detail/LineFaceHits.h
     Core/Detail/ParametricSeeds.h
@@ -323,6 +326,7 @@ set(SCGEOMETRY_SOURCES
     Core/Offset.cpp
     Core/PathGeometry.cpp
     Core/PairedPolygonMesh3d.cpp
+    Core/PartitionedPolygonMesh3d.cpp
     Core/PlaneCurveRoots.cpp
     Core/PlaneOps.cpp
     Core/PointOps.cpp

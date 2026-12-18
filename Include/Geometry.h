@@ -34,6 +34,7 @@
 #include "Core/Offset.h"
 #include "Core/PathGeometry.h"
 #include "Core/PairedPolygonMesh3d.h"
+#include "Core/PartitionedPolygonMesh3d.h"
 #include "Core/PlaneOps.h"
 #include "Core/PointOps.h"
 #include "Core/PolygonRelation2d.h"

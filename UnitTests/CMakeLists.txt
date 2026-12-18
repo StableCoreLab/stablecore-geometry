@@ -141,6 +141,7 @@ set(SCGEOMETRY_CAPABILITY_TEST_SOURCES
     Capabilities/Geometry3d/TestSectionRebuildCore3d.cpp
     Capabilities/Geometry3d/TestTriangleMeshCore3d.cpp
     Capabilities/Geometry3d/TestPairedPolygonMesh3d.cpp
+    Capabilities/Geometry3d/TestPartitionedPolygonMesh3d.cpp
     Capabilities/Geometry3d/TestTransform3d.cpp
     Capabilities/Geometry3d/TestQueryVolume3d.cpp
 )
