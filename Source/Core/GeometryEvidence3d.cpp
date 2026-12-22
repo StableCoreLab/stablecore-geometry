@@ -31,9 +31,14 @@ namespace Geometry
         using Evidence = SCGeometryEvidenceState;
         using Reason = SCGeometryFailureReason;
 
-        // All body and mesh containment queries use this deterministic probe ray.
+        // Stable, mutually nonparallel directions reduce ray/vertex degeneracy in closed-body classification.
         constexpr double kContainmentProbeDirectionY = 0.3713906763541037;
         constexpr double kContainmentProbeDirectionZ = 0.52999894000318;
+        constexpr std::array<std::array<double, 3>, 3> kContainmentProbeDirections{{
+            {{1.0, kContainmentProbeDirectionY, kContainmentProbeDirectionZ}},
+            {{1.0, -0.6180339887498948, 0.22360679774997896}},
+            {{1.0, 0.147197134577, -0.7310585786300049}},
+        }};
 
         template <typename Result>
         void Unknown(Result& result, Reason reason)
@@ -742,52 +747,127 @@ namespace Geometry
 
         struct ClosedTopology
         {
-            struct Use { std::size_t face; bool forward; };
-            std::map<std::pair<std::size_t,std::size_t>, std::vector<Use>> edges;
-            std::map<std::size_t, std::set<std::size_t>> vertexFaces;
+            struct Use
+            {
+                std::size_t face;
+                bool forward;
+                std::size_t firstCorner;
+                std::size_t secondCorner;
+            };
+            std::map<std::pair<std::size_t, std::size_t>, std::vector<Use>> edges;
+            std::map<std::size_t, std::vector<std::size_t>> vertexCorners;
             std::set<std::vector<std::size_t>> faceKeys;
+            std::size_t cornerCount{0};
             bool valid{true};
 
             void AddLoop(const std::vector<std::size_t>& vertices, std::size_t face, bool outer)
             {
-                if (vertices.size()<3) { valid=false; return; }
-                std::set<std::size_t> unique(vertices.begin(),vertices.end());
-                if (unique.size()!=vertices.size()) { valid=false; return; }
-                if (outer && !faceKeys.emplace(unique.begin(),unique.end()).second) valid=false;
-                for (std::size_t i=0; i<vertices.size(); ++i) {
-                    const auto a=vertices[i], b=vertices[(i+1)%vertices.size()];
-                    edges[{std::min(a,b),std::max(a,b)}].push_back({face,a<b});
-                    vertexFaces[a].insert(face);
+                if (vertices.size() < 3)
+                {
+                    valid = false;
+                    return;
+                }
+                const std::set<std::size_t> unique(vertices.begin(), vertices.end());
+                if (unique.size() != vertices.size())
+                {
+                    valid = false;
+                    return;
+                }
+                if (outer && !faceKeys.emplace(unique.begin(), unique.end()).second)
+                {
+                    valid = false;
+                }
+
+                std::vector<std::size_t> corners;
+                corners.reserve(vertices.size());
+                for (const std::size_t vertex : vertices)
+                {
+                    const std::size_t corner = cornerCount++;
+                    corners.push_back(corner);
+                    vertexCorners[vertex].push_back(corner);
+                }
+                for (std::size_t index = 0; index < vertices.size(); ++index)
+                {
+                    const std::size_t next = (index + 1) % vertices.size();
+                    const std::size_t first = vertices[index];
+                    const std::size_t second = vertices[next];
+                    const bool forward = first < second;
+                    const auto key = std::pair{std::min(first, second), std::max(first, second)};
+                    edges[key].push_back({face, forward,
+                                          forward ? corners[index] : corners[next],
+                                          forward ? corners[next] : corners[index]});
                 }
             }
 
             bool Verify(std::size_t faceCount) const
             {
-                if (!valid || faceCount<4 || edges.empty()) return false;
-                std::vector<std::set<std::size_t>> neighbors(faceCount);
-                std::map<std::size_t,std::map<std::size_t,std::set<std::size_t>>> links;
-                for (const auto& [edge,uses] : edges) {
-                    if (uses.size()!=2 || uses[0].forward==uses[1].forward || uses[0].face==uses[1].face) return false;
-                    const auto a=uses[0].face, b=uses[1].face;
-                    neighbors[a].insert(b); neighbors[b].insert(a);
-                    for (auto vertex : {edge.first,edge.second}) {
-                        links[vertex][a].insert(b); links[vertex][b].insert(a);
+                if (!valid || faceCount < 4 || edges.empty())
+                {
+                    return false;
+                }
+                std::map<std::size_t, std::set<std::size_t>> faceNeighbors;
+                std::map<std::size_t, std::map<std::size_t, std::vector<std::size_t>>> vertexLinks;
+                for (const auto& [edge, uses] : edges)
+                {
+                    if (uses.size() != 2 || uses[0].forward == uses[1].forward || uses[0].face == uses[1].face)
+                    {
+                        return false;
                     }
+                    const Use& first = uses[0];
+                    const Use& second = uses[1];
+                    faceNeighbors[first.face].insert(second.face);
+                    faceNeighbors[second.face].insert(first.face);
+                    vertexLinks[edge.first][first.firstCorner].push_back(second.firstCorner);
+                    vertexLinks[edge.first][second.firstCorner].push_back(first.firstCorner);
+                    vertexLinks[edge.second][first.secondCorner].push_back(second.secondCorner);
+                    vertexLinks[edge.second][second.secondCorner].push_back(first.secondCorner);
                 }
                 const auto connected = [](const auto& adjacency, std::size_t start, std::size_t count) {
                     std::set<std::size_t> seen{start};
                     std::vector<std::size_t> pending{start};
-                    while (!pending.empty()) {
-                        auto item=pending.back(); pending.pop_back();
-                        for (auto next : adjacency.at(item)) if (seen.insert(next).second) pending.push_back(next);
+                    while (!pending.empty())
+                    {
+                        const std::size_t item = pending.back();
+                        pending.pop_back();
+                        const auto found = adjacency.find(item);
+                        if (found == adjacency.end())
+                        {
+                            return false;
+                        }
+                        for (const std::size_t next : found->second)
+                        {
+                            if (seen.insert(next).second)
+                            {
+                                pending.push_back(next);
+                            }
+                        }
                     }
-                    return seen.size()==count;
+                    return seen.size() == count;
                 };
-                if (!connected(neighbors,0,faceCount)) return false;
-                for (const auto& [vertex,faces] : vertexFaces) {
-                    const auto& link=links.at(vertex);
-                    for (const auto& [face,adjacent] : link) if (adjacent.size()!=2) return false;
-                    if (!connected(link,*faces.begin(),faces.size())) return false;
+                if (!connected(faceNeighbors, 0, faceCount))
+                {
+                    return false;
+                }
+                for (const auto& [vertex, corners] : vertexCorners)
+                {
+                    const auto vertexLink = vertexLinks.find(vertex);
+                    if (vertexLink == vertexLinks.end())
+                    {
+                        return false;
+                    }
+                    const auto& adjacency = vertexLink->second;
+                    for (const std::size_t corner : corners)
+                    {
+                        const auto neighbors = adjacency.find(corner);
+                        if (neighbors == adjacency.end() || neighbors->second.size() != 2)
+                        {
+                            return false;
+                        }
+                    }
+                    if (!connected(adjacency, corners.front(), corners.size()))
+                    {
+                        return false;
+                    }
                 }
                 return true;
             }
@@ -825,38 +905,71 @@ namespace Geometry
 
         bool ClosedBrep(const SCBrepBody& body, const SCGeometryTolerance3d& tolerance)
         {
-            if (body.ShellCount()!=1 || !body.ShellAtRef(0).IsClosed()) return false;
-            const auto& shell=body.ShellAtRef(0);
+            if (body.ShellCount() != 1 || !body.ShellAtRef(0).IsClosed())
+            {
+                return false;
+            }
+            const auto& shell = body.ShellAtRef(0);
             ClosedTopology topology;
-            std::map<std::size_t,std::vector<ClosedTopology::Use>> edgeUses;
-            for (std::size_t i=0; i<shell.FaceCount(); ++i) {
-                const auto& face=shell.FaceAtRef(i);
-                const auto* plane=dynamic_cast<const SCPlaneSurface*>(face.SupportSurface());
-                if (plane==nullptr) return false;
+            std::map<std::size_t, std::vector<ClosedTopology::Use>> edgeUses;
+            for (std::size_t faceIndex = 0; faceIndex < shell.FaceCount(); ++faceIndex)
+            {
+                const auto& face = shell.FaceAtRef(faceIndex);
+                const auto* plane = dynamic_cast<const SCPlaneSurface*>(face.SupportSurface());
+                if (plane == nullptr)
+                {
+                    return false;
+                }
                 std::shared_ptr<ISCSurface> support(plane->Clone().release());
                 const auto checkLoop = [&](const SCBrepLoop& loop, const SCCurveOnSurface* actual, bool outer) {
                     SCCurveOnSurface expected;
-                    if (!Detail::TryBuildPlanarLoopTrim(body,loop,support,*plane,tolerance,expected)) return false;
-                    if (actual!=nullptr && !Detail::ValidateTrimCorrespondence(
-                        body,loop,*actual,support,*plane,tolerance)) return false;
+                    if (!Detail::TryBuildPlanarLoopTrim(body, loop, support, *plane, tolerance, expected) ||
+                        (actual != nullptr && !Detail::ValidateTrimCorrespondence(
+                                                   body, loop, *actual, support, *plane, tolerance)))
+                    {
+                        return false;
+                    }
                     std::vector<std::size_t> ids;
-                    for (const auto& coedge : loop.Coedges()) {
+                    ids.reserve(loop.CoedgeCount());
+                    for (const auto& coedge : loop.Coedges())
+                    {
                         std::size_t startVertexIndex = 0;
                         std::size_t endVertexIndex = 0;
                         if (!Detail::TryGetCoedgeVertexIndices(body.Edges(), body.VertexCount(), coedge,
-                                                               startVertexIndex, endVertexIndex)) return false;
-                        edgeUses[coedge.EdgeIndex()].push_back({i,!coedge.Reversed()});
+                                                               startVertexIndex, endVertexIndex))
+                        {
+                            return false;
+                        }
+                        edgeUses[coedge.EdgeIndex()].push_back({faceIndex, !coedge.Reversed()});
                         ids.push_back(startVertexIndex);
                     }
-                    topology.AddLoop(ids,i,outer);
+                    topology.AddLoop(ids, faceIndex, outer);
                     return true;
                 };
-                if (!checkLoop(face.OuterLoopRef(),face.OuterTrim().SupportSurface()?&face.OuterTrim():nullptr,true)) return false;
-                for (std::size_t h=0; h<face.HoleCount(); ++h)
-                    if (!checkLoop(face.HoleAt(h),face.HoleTrims().size()>h?&face.HoleTrims()[h]:nullptr,false)) return false;
+                if (!checkLoop(face.OuterLoopRef(),
+                               face.OuterTrim().SupportSurface() != nullptr ? &face.OuterTrim() : nullptr, true))
+                {
+                    return false;
+                }
+                for (std::size_t holeIndex = 0; holeIndex < face.HoleCount(); ++holeIndex)
+                {
+                    const SCCurveOnSurface* trim = face.HoleTrims().size() > holeIndex
+                                                       ? &face.HoleTrims()[holeIndex]
+                                                       : nullptr;
+                    if (!checkLoop(face.HoleAt(holeIndex), trim, false))
+                    {
+                        return false;
+                    }
+                }
             }
-            for (const auto& [index,uses] : edgeUses)
-                if (uses.size()!=2 || uses[0].forward==uses[1].forward || uses[0].face==uses[1].face) return false;
+            for (const auto& [edgeIndex, uses] : edgeUses)
+            {
+                (void)edgeIndex;
+                if (uses.size() != 2 || uses[0].forward == uses[1].forward || uses[0].face == uses[1].face)
+                {
+                    return false;
+                }
+            }
             return topology.Verify(shell.FaceCount());
         }
 
@@ -917,15 +1030,17 @@ namespace Geometry
         // 半开归属。只在两个奇偶结果一致时发布；不按命中点距离去重。
         // 闭合流形及完整根集是调用前提，切触在相邻面贡献偶数次穿越。
         std::optional<bool> HalfOpenRing(const SCPoint3d& origin,
-            const std::vector<SCPoint3d>& vertices, int perturbation)
+            const std::vector<SCPoint3d>& vertices, int perturbation,
+            double directionY = kContainmentProbeDirectionY,
+            double directionZ = kContainmentProbeDirectionZ)
         {
             const auto project = [&](const SCPoint3d& p) {
                 const auto dx=RayAdd(RayScalar(p.x),RayScalar(-origin.x));
                 const auto dy=RayAdd(RayScalar(p.y),RayScalar(-origin.y));
                 const auto dz=RayAdd(RayScalar(p.z),RayScalar(-origin.z));
                 return std::array<RayExpansion,2>{
-                    RayAdd(dy,RayNegate(RayMultiply(dx,RayScalar(kContainmentProbeDirectionY)))),
-                    RayAdd(dz,RayNegate(RayMultiply(dx,RayScalar(kContainmentProbeDirectionZ))))};
+                    RayAdd(dy,RayNegate(RayMultiply(dx,RayScalar(directionY)))),
+                    RayAdd(dz,RayNegate(RayMultiply(dx,RayScalar(directionZ))))};
             };
             bool inside = false;
             for (std::size_t i=0; i<vertices.size(); ++i) {
@@ -953,12 +1068,13 @@ namespace Geometry
             return inside;
         }
 
-        std::optional<bool> HalfOpenFace(const SCPoint3d& origin, const PolyhedronFace3d& face, int perturbation)
+        std::optional<bool> HalfOpenFace(const SCPoint3d& origin, const PolyhedronFace3d& face, int perturbation,
+            double directionY = kContainmentProbeDirectionY, double directionZ = kContainmentProbeDirectionZ)
         {
-            auto inside=HalfOpenRing(origin,face.OuterLoopRef().Vertices(),perturbation);
+            auto inside=HalfOpenRing(origin,face.OuterLoopRef().Vertices(),perturbation,directionY,directionZ);
             if (!inside) return std::nullopt;
             for (std::size_t i=0; i<face.HoleCount(); ++i) {
-                const auto hole=HalfOpenRing(origin,face.HoleAtRef(i).Vertices(),perturbation);
+                const auto hole=HalfOpenRing(origin,face.HoleAtRef(i).Vertices(),perturbation,directionY,directionZ);
                 if (!hole) return std::nullopt;
                 if (*hole) *inside=false;
             }
@@ -966,14 +1082,15 @@ namespace Geometry
         }
 
         std::optional<bool> HalfOpenBrepFace(const SCPoint3d& origin, const SCBrepBody& body,
-            std::size_t faceIndex, int perturbation)
+            std::size_t faceIndex, int perturbation,
+            double directionY = kContainmentProbeDirectionY, double directionZ = kContainmentProbeDirectionZ)
         {
             const auto& face=body.ShellAtRef(0).FaceAtRef(faceIndex);
             const auto ring=[&](const SCBrepLoop& loop) {
                 std::vector<SCPoint3d> points;
                 if (!Detail::AppendRawLoopVertices(body.Vertices(), body.Edges(), loop, points))
                     return std::optional<bool>{};
-                return HalfOpenRing(origin,points,perturbation);
+                return HalfOpenRing(origin,points,perturbation,directionY,directionZ);
             };
             auto inside=ring(face.OuterLoopRef());
             if (!inside) return std::nullopt;
@@ -1186,6 +1303,44 @@ namespace Geometry
             }
             return Classification(crossings%2 ? SCPointContainment3d::Inside : SCPointContainment3d::Outside,false);
         }
+
+        SCPointContainment3dWithStatus ConsensusContainment(
+            const std::array<SCPointContainment3dWithStatus, kContainmentProbeDirections.size()>& rayResults)
+        {
+            std::size_t insideCount = 0;
+            std::size_t outsideCount = 0;
+            SCGeometryFailureReason reasons = Reason::NoProof;
+            for (const auto& rayResult : rayResults)
+            {
+                reasons |= rayResult.evidence.reasons;
+                if (rayResult.state != State::HasResult || !rayResult.payloadValid)
+                {
+                    continue;
+                }
+                if (rayResult.payload == SCPointContainment3d::OnBoundary)
+                {
+                    return rayResult;
+                }
+                insideCount += rayResult.payload == SCPointContainment3d::Inside ? 1U : 0U;
+                outsideCount += rayResult.payload == SCPointContainment3d::Outside ? 1U : 0U;
+            }
+
+            SCPointContainment3dWithStatus result{};
+            if (insideCount >= 2U && outsideCount == 0U)
+            {
+                result = Classification(SCPointContainment3d::Inside, false);
+            }
+            else if (outsideCount >= 2U && insideCount == 0U)
+            {
+                result = Classification(SCPointContainment3d::Outside, false);
+            }
+            else
+            {
+                Unknown(result, reasons);
+            }
+            result.faces = rayResults.front().faces;
+            return result;
+        }
     }
 
     SCPointPlaneSide3dWithStatus LocatePointWithStatus(const SCPoint3d& point, const SCPlane& plane,
@@ -1244,8 +1399,6 @@ namespace Geometry
         if (projection.payloadValid && Close(point,projection.payload.projection.point,tolerance.distanceEpsilon))
             result=Classification(SCPointContainment3d::OnBoundary,true);
         else {
-            const auto line=SCLine3d::FromOriginAndDirection(point,{1.0,kContainmentProbeDirectionY,kContainmentProbeDirectionZ});
-            const auto hits=IntersectLineBrepBodyWithStatus(line,body,tolerance);
             std::vector<std::vector<RayLoop>> loops;
             if (body.ShellCount()==1)
                 for (std::size_t i=0;i<body.ShellAtRef(0).FaceCount();++i) {
@@ -1257,13 +1410,25 @@ namespace Geometry
                     loops.push_back(std::move(*faceLoops));
                 }
             const auto incidence=BuildRayIncidence(loops);
-            result=ClassifyBody(point,projection,hits,ClosedBrep(body,tolerance),tolerance,
-                [&](std::size_t index, int side) { return HalfOpenBrepFace(point,body,index,side); },
-                [&](std::size_t index,const SCPoint3d& hit) {
-                    return WithRayIncidence(ResolveRayBoundary(hit,loops[index],index,tolerance.distanceEpsilon),incidence);
-                });
-            for (const auto& face:hits.faces)
-                result.faces.push_back({face.shellIndex,face.localFaceIndex,face.faceIndex,face.result.state,face.result.evidence});
+            std::array<SCPointContainment3dWithStatus, kContainmentProbeDirections.size()> rayResults{};
+            for (std::size_t rayIndex = 0; rayIndex < kContainmentProbeDirections.size(); ++rayIndex) {
+                const auto& direction = kContainmentProbeDirections[rayIndex];
+                const auto line = SCLine3d::FromOriginAndDirection(
+                    point, {direction[0], direction[1], direction[2]});
+                const auto hits=IntersectLineBrepBodyWithStatus(line,body,tolerance);
+                auto& rayResult = rayResults[rayIndex];
+                rayResult=ClassifyBody(point,projection,hits,ClosedBrep(body, tolerance),tolerance,
+                    [&](std::size_t index, int side) {
+                        return HalfOpenBrepFace(point,body,index,side,direction[1],direction[2]);
+                    },
+                    [&](std::size_t index,const SCPoint3d& hit) {
+                        return WithRayIncidence(ResolveRayBoundary(hit,loops[index],index,tolerance.distanceEpsilon),incidence);
+                    });
+                for (const auto& face:hits.faces)
+                    rayResult.faces.push_back({face.shellIndex,face.localFaceIndex,face.faceIndex,
+                                               face.result.state,face.result.evidence});
+            }
+            result = ConsensusContainment(rayResults);
         }
         if (result.faces.empty()) for (const auto& face:projection.faces)
             result.faces.push_back({face.shellIndex,face.localFaceIndex,face.faceIndex,face.result.state,face.result.evidence});
@@ -1275,17 +1440,26 @@ namespace Geometry
     {
         if (!tolerance.IsValid() || !point.IsValid() || !body.IsValid(tolerance)) return {};
         const auto projection=ProjectPointToPolyhedronBodyWithStatus(point,body,tolerance);
-        const auto line=SCLine3d::FromOriginAndDirection(point,{1.0,kContainmentProbeDirectionY,kContainmentProbeDirectionZ});
-        const auto hits=IntersectLinePolyhedronBodyWithStatus(line,body,tolerance);
         const auto loops=PolyhedronRayLoops(body);
         const auto incidence=BuildRayIncidence(loops);
-        auto result=ClassifyBody(point,projection,hits,ClosedPolyhedron(body),tolerance,
-            [&](std::size_t index, int side) { return HalfOpenFace(point,body.FaceAtRef(index),side); },
-            [&](std::size_t index,const SCPoint3d& hit) {
-                return WithRayIncidence(ResolveRayBoundary(hit,loops[index],index,tolerance.distanceEpsilon),incidence);
-            });
-        for (std::size_t i=0;i<hits.faces.size();++i)
-            result.faces.push_back({0,i,i,hits.faces[i].state,hits.faces[i].evidence});
+        std::array<SCPointContainment3dWithStatus, kContainmentProbeDirections.size()> rayResults{};
+        for (std::size_t rayIndex = 0; rayIndex < kContainmentProbeDirections.size(); ++rayIndex) {
+            const auto& direction = kContainmentProbeDirections[rayIndex];
+            const auto line = SCLine3d::FromOriginAndDirection(
+                point, {direction[0], direction[1], direction[2]});
+            const auto hits=IntersectLinePolyhedronBodyWithStatus(line,body,tolerance);
+            auto& rayResult = rayResults[rayIndex];
+            rayResult=ClassifyBody(point,projection,hits,ClosedPolyhedron(body),tolerance,
+                [&](std::size_t index, int side) {
+                    return HalfOpenFace(point,body.FaceAtRef(index),side,direction[1],direction[2]);
+                },
+                [&](std::size_t index,const SCPoint3d& hit) {
+                    return WithRayIncidence(ResolveRayBoundary(hit,loops[index],index,tolerance.distanceEpsilon),incidence);
+                });
+            for (std::size_t i=0;i<hits.faces.size();++i)
+                rayResult.faces.push_back({0,i,i,hits.faces[i].state,hits.faces[i].evidence});
+        }
+        auto result = ConsensusContainment(rayResults);
         return result;
     }
 
@@ -1296,9 +1470,6 @@ namespace Geometry
         const auto projection=ProjectPointToTriangleMeshWithStatus(point,mesh,tolerance);
         if (projection.payloadValid && Close(point,projection.payload.point,tolerance.distanceEpsilon))
             return Classification(SCPointContainment3d::OnBoundary,true);
-        const auto line=SCLine3d::FromOriginAndDirection(point,{1.0,kContainmentProbeDirectionY,kContainmentProbeDirectionZ});
-        const auto hits=IntersectLineTriangleMeshWithStatus(line,mesh,tolerance);
-        // 仅作共享分类器的数据视图，不构造另一个公共操作结果。
         struct MeshProjectionView {
             bool payloadValid;
             struct Payload { SCTriangleMeshProjection3d projection; } payload;
@@ -1312,11 +1483,6 @@ namespace Geometry
             SCGeometryEvidenceStatus evidence;
         };
         const MeshProjectionView projected{projection.payloadValid,{projection.payload},projection.evidence};
-        MeshHitsView intersections{{},hits.evidence};
-        for (std::size_t i=0; i<hits.payload.points.size(); ++i) {
-            intersections.payload.faceIndices.push_back(hits.payload.triangleIndices[i]);
-            intersections.payload.hits.push_back({true,true,hits.payload.lineParameters[i],0,0,hits.payload.points[i]});
-        }
         std::vector<std::vector<RayLoop>> loops;
         for (std::size_t i=0;i<mesh.TriangleCount();++i) {
             const auto ids=mesh.TriangleIndicesAt(i);
@@ -1329,23 +1495,38 @@ namespace Geometry
             loops.push_back({std::move(loop)});
         }
         const auto incidence=BuildRayIncidence(loops);
-        auto result=ClassifyBody(point,projected,intersections,ClosedMesh(mesh),tolerance,
-            [&](std::size_t index,int side) {
-                const auto tri=mesh.TriangleAt(index);
-                return HalfOpenRing(point,{tri.a,tri.b,tri.c},side);
-            },
-            [&](std::size_t index,const SCPoint3d& hit) {
-                return WithRayIncidence(ResolveRayBoundary(hit,loops[index],index,tolerance.distanceEpsilon),incidence);
-            });
-        for (std::size_t i=0;i<hits.triangles.size();++i) {
-            const auto& evidence=hits.triangles[i];
-            const bool hasHit=std::find(hits.payload.triangleIndices.begin(),hits.payload.triangleIndices.end(),i)!=hits.payload.triangleIndices.end();
-            const State state=hasHit?State::HasResult:
-                HasGeometryFailureReason(evidence.reasons,Reason::NonUnique)?State::NonUnique:
-                evidence.negativeCompleteness==Evidence::Verified?State::NoResult:State::Unknown;
-            result.faces.push_back({0,i,i,state,evidence});
+        std::array<SCPointContainment3dWithStatus, kContainmentProbeDirections.size()> rayResults{};
+        for (std::size_t rayIndex = 0; rayIndex < kContainmentProbeDirections.size(); ++rayIndex) {
+            const auto& direction = kContainmentProbeDirections[rayIndex];
+            const auto line = SCLine3d::FromOriginAndDirection(
+                point, {direction[0], direction[1], direction[2]});
+            const auto hits=IntersectLineTriangleMeshWithStatus(line,mesh,tolerance);
+            MeshHitsView intersections{{},hits.evidence};
+            for (std::size_t i=0; i<hits.payload.points.size(); ++i) {
+                intersections.payload.faceIndices.push_back(hits.payload.triangleIndices[i]);
+                intersections.payload.hits.push_back(
+                    {true,true,hits.payload.lineParameters[i],0,0,hits.payload.points[i]});
+            }
+            auto& rayResult=rayResults[rayIndex];
+            rayResult=ClassifyBody(point,projected,intersections,ClosedMesh(mesh),tolerance,
+                [&](std::size_t index,int side) {
+                    const auto tri=mesh.TriangleAt(index);
+                    return HalfOpenRing(point,{tri.a,tri.b,tri.c},side,direction[1],direction[2]);
+                },
+                [&](std::size_t index,const SCPoint3d& hit) {
+                    return WithRayIncidence(ResolveRayBoundary(hit,loops[index],index,tolerance.distanceEpsilon),incidence);
+                });
+            for (std::size_t i=0;i<hits.triangles.size();++i) {
+                const auto& evidence=hits.triangles[i];
+                const bool hasHit=std::find(hits.payload.triangleIndices.begin(),hits.payload.triangleIndices.end(),i)!=hits.payload.triangleIndices.end();
+                const State state=hasHit?State::HasResult:
+                    HasGeometryFailureReason(evidence.reasons,Reason::NonUnique)?State::NonUnique:
+                    evidence.negativeCompleteness==Evidence::Verified?State::NoResult:State::Unknown;
+                rayResult.faces.push_back({0,i,i,state,evidence});
+            }
         }
+        auto result=ConsensusContainment(rayResults);
         return result;
     }
 
-}
+}  // namespace Geometry

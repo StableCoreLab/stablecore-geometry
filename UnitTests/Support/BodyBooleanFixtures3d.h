@@ -10,6 +10,7 @@
 #include <gtest/gtest.h>
 
 #include "Core/BodyBoolean.h"
+#include "Types/Geometry3d/SCTransform3d.h"
 #include "Brep/BrepConversion.h"
 #include "Core/Measure.h"
 #include "Geometry3d/SCLineCurve3d.h"
@@ -41,6 +42,15 @@ namespace
     void ExpectUnsupportedOperation(const Geometry::BodyBooleanResult3d& result)
     {
         EXPECT_EQ(result.issue, BodyBooleanIssue3d::UnsupportedOperation);
+        EXPECT_FALSE(result.IsSuccess());
+        EXPECT_EQ(result.body.FaceCount(), 0U);
+        EXPECT_TRUE(result.bodies.empty());
+        EXPECT_FALSE(result.producedEmptyResult);
+    }
+
+    void ExpectNumericalUncertainty(const Geometry::BodyBooleanResult3d& result)
+    {
+        EXPECT_EQ(result.issue, BodyBooleanIssue3d::NumericalUncertainty);
         EXPECT_FALSE(result.IsSuccess());
         EXPECT_EQ(result.body.FaceCount(), 0U);
         EXPECT_TRUE(result.bodies.empty());
@@ -260,6 +270,60 @@ namespace
         clipped = ClipPolygonAgainstAxisAlignedHalfSpace(clipped, 1, 1.0, false);
         const double overlapHeight = std::max(0.0, std::min(1.0, maxZ) - std::max(0.0, minZ));
         return PolygonArea(clipped) * overlapHeight;
+    }
+
+    [[nodiscard]] PolyhedronBody BuildTransformedAxisAlignedBoxBody(const double minX,
+                                                                     const double minY,
+                                                                     const double minZ,
+                                                                     const double maxX,
+                                                                     const double maxY,
+                                                                     const double maxZ,
+                                                                     const Geometry::SCTransform3d& transform)
+    {
+        const PolyhedronBody box = BuildAxisAlignedBoxBody(minX, minY, minZ, maxX, maxY, maxZ);
+        std::vector<PolyhedronFace3d> faces;
+        faces.reserve(box.FaceCount());
+        const auto transformLoop = [&](const PolyhedronLoop3d& loop) {
+            std::vector<SCPoint3d> vertices;
+            vertices.reserve(loop.VertexCount());
+            for (std::size_t index = 0; index < loop.VertexCount(); ++index)
+            {
+                vertices.push_back(transform.Apply(loop.VertexAt(index)));
+            }
+            return PolyhedronLoop3d(std::move(vertices));
+        };
+        for (const PolyhedronFace3d& face : box.Faces())
+        {
+            const SCPlane plane = SCPlane::FromPointAndNormal(
+                transform.Apply(face.SupportPlane().origin), transform.Apply(face.SupportPlane().normal));
+            std::vector<PolyhedronLoop3d> holes;
+            holes.reserve(face.HoleCount());
+            for (std::size_t holeIndex = 0; holeIndex < face.HoleCount(); ++holeIndex)
+            {
+                holes.push_back(transformLoop(face.HoleAt(holeIndex)));
+            }
+            faces.emplace_back(plane, transformLoop(face.OuterLoop()), std::move(holes));
+        }
+        return PolyhedronBody(std::move(faces));
+    }
+
+    [[nodiscard]] PolyhedronBody BuildRotatedAxisAlignedBoxBody(const double minX,
+                                                                  const double minY,
+                                                                  const double minZ,
+                                                                  const double maxX,
+                                                                  const double maxY,
+                                                                  const double maxZ,
+                                                                  const SCPoint3d& rotationOrigin,
+                                                                  const double angleRadians)
+    {
+        const PolyhedronBody box = BuildAxisAlignedBoxBody(minX, minY, minZ, maxX, maxY, maxZ);
+        std::vector<PolyhedronFace3d> faces;
+        faces.reserve(box.FaceCount());
+        for (const PolyhedronFace3d& face : box.Faces())
+        {
+            faces.push_back(RotateFaceAroundZ(face, rotationOrigin, angleRadians));
+        }
+        return PolyhedronBody(std::move(faces));
     }
 
     [[nodiscard]] PolyhedronBody BuildRotatedPrismaticBox(

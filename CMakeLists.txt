@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 
-project(SCGeometry VERSION 1.0.0 LANGUAGES CXX)
+project(SCGeometry VERSION 2.0.0 LANGUAGES CXX)
 
 set(SCGEOMETRY_ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
 
@@ -309,6 +309,7 @@ set(SCGEOMETRY_SOURCES
     Core/ArcConstruction2d.cpp
     Core/AxisOps.cpp
     Core/BodyBoolean.cpp
+    Core/Detail/PlanarBodyCsg.cpp
     Core/CadGeometry.cpp
     Core/CurveRegionClip.cpp
     Core/Boolean.cpp

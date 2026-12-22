@@ -1,16 +1,28 @@
 #include "Core/BodyBoolean.h"
+#include "Detail/PlanarBodyCsg.h"
 
 #include <algorithm>
 #include <numeric>
 #include "Support/StableNumerics.h"
 #include <array>
 #include <cmath>
+#include <limits>
+#include <iterator>
+#include <map>
+#include <set>
 #include <utility>
 #include <vector>
 
 #include "Brep/BrepConversion.h"
+#include "Brep/PolyhedronFace3d.h"
+#include "Brep/PolyhedronLoop3d.h"
 #include "../Brep/LoopGeometry.h"
 #include "Core/Measure.h"
+#include "Core/MeshConversion.h"
+#include "Core/Relation.h"
+#include "Core/Validation.h"
+#include "Geometry2d/SCPolygon2d.h"
+#include "Geometry2d/SCPolyline2d.h"
 #include "Geometry3d/SCLineCurve3d.h"
 #include "Geometry3d/SCPlaneSurface.h"
 #include "Support/Epsilon.h"
@@ -44,77 +56,157 @@ namespace Geometry
             BodyBooleanResult3d result;
             result.issue = BodyBooleanIssue3d::UnsupportedOperation;
             result.message =
-                "3D body boolean currently supports only deterministic straight-edge closed-body subsets: "
-                "geometrically-equivalent/disjoint, axis-aligned contained, single-box, and face-connected orthogonal-box unions, "
-                "plus positive-volume non-coplanar convex polyhedral intersections.";
+                "The body boolean input is outside the supported geometry contract: only closed single-shell bodies "
+                "with planar support surfaces and straight boundary edges are accepted; shell-level operations, "
+                "multi-shell inputs, curved edges, and non-planar support surfaces are unsupported.";
+            return result;
+        }
+
+        [[nodiscard]] BodyBooleanResult3d MakeNumericalUncertaintyResult()
+        {
+            BodyBooleanResult3d result;
+            result.issue = BodyBooleanIssue3d::NumericalUncertainty;
+            result.message =
+                "The body boolean result could not be proven valid at the requested geometry tolerance.";
             return result;
         }
 
         [[nodiscard]] bool BoundsLexicographicallyLess(const SCBox3d& first, const SCBox3d& second);
 
-        [[nodiscard]] bool IsClosedManifoldSingleShell(const SCBrepBody& body, const double epsilon)
+        [[nodiscard]] bool IsClosedManifold(const SCBrepBody& body, const SCGeometryTolerance3d& tolerance)
         {
-            const SCGeometryTolerance3d tolerance{epsilon, epsilon, epsilon};
-            if (!body.IsValid(tolerance) || body.ShellCount() != 1)
+            if (!body.IsValid(tolerance) || body.ShellCount() == 0)
             {
                 return false;
             }
 
-            const SCBrepShell& shell = body.ShellAtRef(0);
-            if (!shell.IsClosed())
+            std::vector<std::size_t> bodyEdgeUses(body.EdgeCount(), 0U);
+            std::vector<int> bodyEdgeOrientationBalance(body.EdgeCount(), 0);
+            for (const SCBrepShell& shell : body.Shells())
             {
-                return false;
-            }
-
-            std::vector<std::size_t> uses(body.EdgeCount(), 0U);
-            std::vector<int> orientationBalance(body.EdgeCount(), 0);
-            const auto validateLoop = [&](const SCBrepLoop& loop) {
-                if (loop.CoedgeCount() < 3)
+                if (!shell.IsClosed())
                 {
                     return false;
                 }
 
-                std::size_t expectedStart = static_cast<std::size_t>(-1);
-                std::size_t firstStart = static_cast<std::size_t>(-1);
-                for (const SCBrepCoedge& coedge : loop.Coedges())
-                {
-                    std::size_t start = 0;
-                    std::size_t end = 0;
-                    if (!Detail::TryGetCoedgeVertexIndices(body.Edges(), body.VertexCount(), coedge, start, end) ||
-                        start == end ||
-                        (expectedStart != static_cast<std::size_t>(-1) && expectedStart != start))
+                std::vector<std::size_t> uses(body.EdgeCount(), 0U);
+                std::vector<int> orientationBalance(body.EdgeCount(), 0);
+                std::map<std::size_t, std::vector<std::pair<std::size_t, std::size_t>>> vertexLinks;
+                const auto validateLoop = [&](const SCBrepLoop& loop) {
+                    if (loop.CoedgeCount() < 3)
                     {
                         return false;
                     }
 
-                    if (firstStart == static_cast<std::size_t>(-1))
+                    std::size_t expectedStart = static_cast<std::size_t>(-1);
+                    std::size_t firstStart = static_cast<std::size_t>(-1);
+                    std::vector<std::size_t> loopStarts;
+                    std::vector<std::size_t> loopEnds;
+                    loopStarts.reserve(loop.CoedgeCount());
+                    loopEnds.reserve(loop.CoedgeCount());
+                    for (const SCBrepCoedge& coedge : loop.Coedges())
                     {
-                        firstStart = start;
+                        std::size_t start = 0;
+                        std::size_t end = 0;
+                        if (!Detail::TryGetCoedgeVertexIndices(body.Edges(), body.VertexCount(), coedge, start, end) ||
+                            start == end ||
+                            (expectedStart != static_cast<std::size_t>(-1) && expectedStart != start))
+                        {
+                            return false;
+                        }
+
+                        if (firstStart == static_cast<std::size_t>(-1))
+                        {
+                            firstStart = start;
+                        }
+                        loopStarts.push_back(start);
+                        loopEnds.push_back(end);
+                        expectedStart = end;
+                        ++uses[coedge.EdgeIndex()];
+                        orientationBalance[coedge.EdgeIndex()] += coedge.Reversed() ? -1 : 1;
+                        ++bodyEdgeUses[coedge.EdgeIndex()];
+                        bodyEdgeOrientationBalance[coedge.EdgeIndex()] += coedge.Reversed() ? -1 : 1;
                     }
-                    expectedStart = end;
-                    ++uses[coedge.EdgeIndex()];
-                    orientationBalance[coedge.EdgeIndex()] += coedge.Reversed() ? -1 : 1;
-                }
-                return expectedStart == firstStart;
-            };
-            for (const SCBrepFace& face : shell.Faces())
-            {
-                if (!validateLoop(face.OuterLoopRef()))
+                    if (expectedStart != firstStart)
+                    {
+                        return false;
+                    }
+                    for (std::size_t index = 0; index < loopStarts.size(); ++index)
+                    {
+                        const std::size_t vertex = loopStarts[index];
+                        const std::size_t previous = loopStarts[(index + loopStarts.size() - 1) % loopStarts.size()];
+                        const std::size_t next = loopEnds[index];
+                        if (previous == next)
+                        {
+                            return false;
+                        }
+                        vertexLinks[vertex].emplace_back(previous, next);
+                    }
+                    return true;
+                };
+
+                for (const SCBrepFace& face : shell.Faces())
                 {
-                    return false;
+                    if (!validateLoop(face.OuterLoopRef()))
+                    {
+                        return false;
+                    }
+                    for (const SCBrepLoop& hole : face.HoleLoops())
+                    {
+                        if (!validateLoop(hole))
+                        {
+                            return false;
+                        }
+                    }
                 }
-                for (const SCBrepLoop& hole : face.HoleLoops())
+
+                for (std::size_t edgeIndex = 0; edgeIndex < body.EdgeCount(); ++edgeIndex)
                 {
-                    if (!validateLoop(hole))
+                    if (uses[edgeIndex] != 0U &&
+                        (uses[edgeIndex] != 2U || orientationBalance[edgeIndex] != 0))
+                    {
+                        return false;
+                    }
+                }
+                for (const auto& [vertex, corners] : vertexLinks)
+                {
+                    (void)vertex;
+                    std::map<std::size_t, std::vector<std::size_t>> linkGraph;
+                    for (const auto& [previous, next] : corners)
+                    {
+                        linkGraph[previous].push_back(next);
+                        linkGraph[next].push_back(previous);
+                    }
+                    if (linkGraph.empty() || std::any_of(linkGraph.begin(), linkGraph.end(), [](const auto& entry) {
+                            return entry.second.size() != 2U;
+                        }))
+                    {
+                        return false;
+                    }
+                    std::set<std::size_t> visitedLinkVertices;
+                    std::vector<std::size_t> pending{linkGraph.begin()->first};
+                    while (!pending.empty())
+                    {
+                        const std::size_t current = pending.back();
+                        pending.pop_back();
+                        if (!visitedLinkVertices.insert(current).second)
+                        {
+                            continue;
+                        }
+                        for (const std::size_t neighbor : linkGraph[current])
+                        {
+                            pending.push_back(neighbor);
+                        }
+                    }
+                    if (visitedLinkVertices.size() != linkGraph.size())
                     {
                         return false;
                     }
                 }
             }
-
             for (std::size_t edgeIndex = 0; edgeIndex < body.EdgeCount(); ++edgeIndex)
             {
-                if (uses[edgeIndex] != 2U || orientationBalance[edgeIndex] != 0)
+                if (bodyEdgeUses[edgeIndex] != 2U || bodyEdgeOrientationBalance[edgeIndex] != 0)
                 {
                     return false;
                 }
@@ -122,7 +214,13 @@ namespace Geometry
             return true;
         }
 
-        [[nodiscard]] bool HasConsistentEdgeEndpoints(const SCBrepBody& body, const double epsilon)
+        [[nodiscard]] bool IsClosedManifoldSingleShell(const SCBrepBody& body,
+                                                        const SCGeometryTolerance3d& tolerance)
+        {
+            return body.ShellCount() == 1 && IsClosedManifold(body, tolerance);
+        }
+
+        [[nodiscard]] bool HasConsistentEdgeEndpoints(const SCBrepBody& body, const SCGeometryTolerance3d& tolerance)
         {
             for (const SCBrepEdge& edge : body.Edges())
             {
@@ -135,8 +233,8 @@ namespace Geometry
                 const SCPoint3d curveStart = edge.Curve()->PointAt(edge.Curve()->StartParameter());
                 const SCPoint3d curveEnd = edge.Curve()->PointAt(edge.Curve()->EndParameter());
                 if (!curveStart.IsValid() || !curveEnd.IsValid() ||
-                    !curveStart.AlmostEquals(body.VertexAtRef(edge.StartVertexIndex()).Point(), epsilon) ||
-                    !curveEnd.AlmostEquals(body.VertexAtRef(edge.EndVertexIndex()).Point(), epsilon))
+                    !curveStart.AlmostEquals(body.VertexAtRef(edge.StartVertexIndex()).Point(), tolerance.distanceEpsilon) ||
+                    !curveEnd.AlmostEquals(body.VertexAtRef(edge.EndVertexIndex()).Point(), tolerance.distanceEpsilon))
                 {
                     return false;
                 }
@@ -144,17 +242,19 @@ namespace Geometry
             return true;
         }
 
-        [[nodiscard]] bool HasPlanarFaceBoundariesConsistentWithSupport(const SCBrepBody& body, const double epsilon)
+        [[nodiscard]] bool HasPlanarFaceBoundariesConsistentWithSupport(
+            const SCBrepBody& body, const SCGeometryTolerance3d& tolerance)
         {
             const auto loopLiesOnPlane = [&](const SCBrepLoop& loop, const SCPlane& plane) {
                 std::vector<SCPoint3d> vertices;
-                if (!Detail::AppendLoopVertices(body, loop, vertices, epsilon))
+                if (!Detail::AppendLoopVertices(body, loop, vertices, tolerance.distanceEpsilon))
                 {
                     return false;
                 }
 
                 return std::all_of(vertices.begin(), vertices.end(), [&](const SCPoint3d& vertex) {
-                    return std::abs(plane.SignedDistanceTo(vertex, epsilon)) <= epsilon;
+                    return std::abs(plane.SignedDistanceTo(vertex, tolerance.distanceEpsilon)) <=
+                           tolerance.distanceEpsilon;
                 });
             };
             for (const SCBrepShell& shell : body.Shells())
@@ -168,9 +268,10 @@ namespace Geometry
                     }
 
                     SCPlane plane;
-                    SCGeometryTolerance3d planeTolerance{};
-                    planeTolerance.distanceEpsilon = epsilon;
-                    if (!Detail::TryActualPlane(*planeSurface, planeTolerance, plane)) return false;
+                    if (!Detail::TryActualPlane(*planeSurface, tolerance, plane))
+                    {
+                        return false;
+                    }
                     if (!loopLiesOnPlane(face.OuterLoopRef(), plane))
                     {
                         return false;
@@ -181,6 +282,125 @@ namespace Geometry
                         {
                             return false;
                         }
+                    }
+                }
+            }
+            return true;
+        }
+
+        [[nodiscard]] bool HasValidPlanarFaceRegions(const SCBrepBody& body,
+                                                       const SCGeometryTolerance3d& tolerance)
+        {
+            for (const SCBrepShell& shell : body.Shells())
+            {
+                for (const SCBrepFace& face : shell.Faces())
+                {
+                    const auto* planeSurface = dynamic_cast<const SCPlaneSurface*>(face.SupportSurface());
+                    if (planeSurface == nullptr)
+                    {
+                        continue;
+                    }
+                    SCPlane plane;
+                    if (!Detail::TryActualPlane(*planeSurface, tolerance, plane))
+                    {
+                        return false;
+                    }
+                    const SCVector3d normal = plane.UnitNormal(tolerance.distanceEpsilon);
+                    if (!normal.IsValid())
+                    {
+                        return false;
+                    }
+                    SCVector3d referenceAxis{1.0, 0.0, 0.0};
+                    if (std::abs(Dot(normal, referenceAxis)) > 0.8)
+                    {
+                        referenceAxis = SCVector3d{0.0, 1.0, 0.0};
+                    }
+                    const SCVector3d rawU = Cross(referenceAxis, normal);
+                    const double uLength = std::hypot(rawU.x, rawU.y, rawU.z);
+                    if (!std::isfinite(uLength) || uLength <= tolerance.angleEpsilon)
+                    {
+                        return false;
+                    }
+                    const SCVector3d u = rawU / uLength;
+                    const SCVector3d v = Cross(normal, u);
+                    double coordinateScale = 0.0;
+                    const auto updateCoordinateScale = [&](const SCBrepLoop& loop) {
+                        std::vector<SCPoint3d> points;
+                        if (!Detail::AppendLoopVertices(body, loop, points, tolerance.distanceEpsilon) ||
+                            points.size() < 3U)
+                        {
+                            return false;
+                        }
+                        for (const SCPoint3d& point : points)
+                        {
+                            coordinateScale = std::max({coordinateScale, std::abs(point.x), std::abs(point.y),
+                                                        std::abs(point.z)});
+                        }
+                        return true;
+                    };
+                    if (!updateCoordinateScale(face.OuterLoopRef()))
+                    {
+                        return false;
+                    }
+                    for (const SCBrepLoop& hole : face.HoleLoops())
+                    {
+                        if (!updateCoordinateScale(hole))
+                        {
+                            return false;
+                        }
+                    }
+                    const double regionEpsilon =
+                        tolerance.distanceEpsilon > 0.0
+                            ? tolerance.distanceEpsilon
+                            : std::max(std::numeric_limits<double>::denorm_min(),
+                                       64.0 * std::numeric_limits<double>::epsilon() * coordinateScale);
+                    if (!std::isfinite(regionEpsilon) || regionEpsilon <= 0.0)
+                    {
+                        return false;
+                    }
+                    const auto projectLoop = [&](const SCBrepLoop& loop, SCPolyline2d& projected) {
+                        std::vector<SCPoint3d> points3d;
+                        if (!Detail::AppendLoopVertices(body, loop, points3d, tolerance.distanceEpsilon) ||
+                            points3d.size() < 3U)
+                        {
+                            return false;
+                        }
+                        std::vector<SCPoint2d> points2d;
+                        points2d.reserve(points3d.size());
+                        for (const SCPoint3d& point : points3d)
+                        {
+                            const SCVector3d delta = point - plane.origin;
+                            const double x = Dot(delta, u);
+                            const double y = Dot(delta, v);
+                            if (!std::isfinite(x) || !std::isfinite(y))
+                            {
+                                return false;
+                            }
+                            points2d.emplace_back(x, y);
+                        }
+                        projected = SCPolyline2d(std::move(points2d), SCPolylineClosure::Closed);
+                        return projected.IsValid(regionEpsilon);
+                    };
+
+                    SCPolyline2d outer;
+                    if (!projectLoop(face.OuterLoopRef(), outer))
+                    {
+                        return false;
+                    }
+                    std::vector<SCPolyline2d> holes;
+                    holes.reserve(face.HoleCount());
+                    for (const SCBrepLoop& hole : face.HoleLoops())
+                    {
+                        SCPolyline2d projectedHole;
+                        if (!projectLoop(hole, projectedHole))
+                        {
+                            return false;
+                        }
+                        holes.push_back(std::move(projectedHole));
+                    }
+                    if (!Validate(SCPolygon2d(std::move(outer), std::move(holes)), regionEpsilon).valid)
+                    {
+                        return false;
                     }
                 }
             }
@@ -237,10 +457,11 @@ namespace Geometry
         }
 
         [[nodiscard]] bool TryBuildBooleanSolid(const SCBrepBody& body,
-                                                const double epsilon,
+                                                const SCGeometryTolerance3d& tolerance,
                                                 BooleanSolid3d& solid)
         {
-            if (!IsClosedManifoldSingleShell(body, epsilon))
+            const double epsilon = tolerance.distanceEpsilon;
+            if (!IsClosedManifoldSingleShell(body, tolerance))
             {
                 return false;
             }
@@ -266,9 +487,10 @@ namespace Geometry
                 }
 
                 SCPlane actualPlane;
-                SCGeometryTolerance3d planeTolerance{};
-                planeTolerance.distanceEpsilon = epsilon;
-                if (!Detail::TryActualPlane(*planeSurface, planeTolerance, actualPlane)) return false;
+                if (!Detail::TryActualPlane(*planeSurface, tolerance, actualPlane))
+                {
+                    return false;
+                }
                 const SCVector3d normal = actualPlane.normal;
                 if (!normal.IsValid())
                 {
@@ -380,31 +602,962 @@ namespace Geometry
             });
         }
 
-        [[nodiscard]] bool TryBuildConvexIntersection(const SCBrepBody& first,
-                                                       const SCBrepBody& second,
-                                                       const double epsilon,
-                                                       const double angleEpsilon,
-                                                       SCBrepBody& result)
+        [[nodiscard]] bool ProvesBodyInsideConvexSolid(const SCBrepBody& body,
+                                                       const BooleanSolid3d& convexSolid,
+                                                       const SCGeometryTolerance3d& tolerance)
         {
-            BooleanSolid3d firstSolid;
-            BooleanSolid3d secondSolid;
-            if (!TryBuildBooleanSolid(first, epsilon, firstSolid) || !TryBuildBooleanSolid(second, epsilon, secondSolid))
+            if (!body.IsValid(tolerance) || body.VertexCount() == 0U || convexSolid.planes.size() < 4U)
+            {
+                return false;
+            }
+            double coordinateScale = 1.0;
+            for (const SCBrepVertex& vertex : body.Vertices())
+            {
+                const SCPoint3d& point = vertex.Point();
+                coordinateScale = std::max({coordinateScale, std::abs(point.x), std::abs(point.y), std::abs(point.z)});
+            }
+            const double roundoffBound =
+                128.0 * std::numeric_limits<double>::epsilon() * coordinateScale;
+            if (!std::isfinite(roundoffBound))
+            {
+                return false;
+            }
+            for (const SCBrepVertex& vertex : body.Vertices())
+            {
+                for (const SCPlane& plane : convexSolid.planes)
+                {
+                    const double distance = plane.SignedDistanceTo(vertex.Point(), tolerance.distanceEpsilon);
+                    if (!std::isfinite(distance) || distance > roundoffBound)
+                    {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+
+        enum class ConvexIntersectionAttempt
+        {
+            Unsupported,
+            NumericalUncertainty,
+            Empty,
+            Success
+        };
+
+        [[nodiscard]] bool HasSeparatingAxis(const BooleanSolid3d& firstSolid,
+                                             const BooleanSolid3d& secondSolid,
+                                             const SCVector3d& axis)
+        {
+            double firstMin = std::numeric_limits<double>::infinity();
+            double firstMax = -std::numeric_limits<double>::infinity();
+            double secondMin = std::numeric_limits<double>::infinity();
+            double secondMax = -std::numeric_limits<double>::infinity();
+            std::vector<SCPoint3d> firstMinPoints;
+            std::vector<SCPoint3d> firstMaxPoints;
+            std::vector<SCPoint3d> secondMinPoints;
+            std::vector<SCPoint3d> secondMaxPoints;
+            const SCPoint3d reference = firstSolid.vertices.front();
+            for (const SCPoint3d& point : firstSolid.vertices)
+            {
+                const double projection = Dot(point - reference, axis);
+                if (!std::isfinite(projection))
+                {
+                    return false;
+                }
+                if (projection < firstMin)
+                {
+                    firstMin = projection;
+                    firstMinPoints.clear();
+                    firstMinPoints.push_back(point);
+                }
+                else if (projection == firstMin)
+                {
+                    firstMinPoints.push_back(point);
+                }
+                if (projection > firstMax)
+                {
+                    firstMax = projection;
+                    firstMaxPoints.clear();
+                    firstMaxPoints.push_back(point);
+                }
+                else if (projection == firstMax)
+                {
+                    firstMaxPoints.push_back(point);
+                }
+            }
+            for (const SCPoint3d& point : secondSolid.vertices)
+            {
+                const double projection = Dot(point - reference, axis);
+                if (!std::isfinite(projection))
+                {
+                    return false;
+                }
+                if (projection < secondMin)
+                {
+                    secondMin = projection;
+                    secondMinPoints.clear();
+                    secondMinPoints.push_back(point);
+                }
+                else if (projection == secondMin)
+                {
+                    secondMinPoints.push_back(point);
+                }
+                if (projection > secondMax)
+                {
+                    secondMax = projection;
+                    secondMaxPoints.clear();
+                    secondMaxPoints.push_back(point);
+                }
+                else if (projection == secondMax)
+                {
+                    secondMaxPoints.push_back(point);
+                }
+            }
+            const double overlap = std::min(firstMax, secondMax) - std::max(firstMin, secondMin);
+            const double projectionScale =
+                std::max({1.0, std::abs(firstMin), std::abs(firstMax), std::abs(secondMin), std::abs(secondMax)});
+            const double roundoffBound =
+                32.0 * std::numeric_limits<double>::epsilon() * projectionScale;
+            const auto pointsMatchAtRoundoff = [](const SCPoint3d& first, const SCPoint3d& second) {
+                const double coordinateScale =
+                    std::max({1.0, std::abs(first.x), std::abs(first.y), std::abs(first.z),
+                              std::abs(second.x), std::abs(second.y), std::abs(second.z)});
+                const double bound = 128.0 * std::numeric_limits<double>::epsilon() * coordinateScale;
+                return std::abs(first.x - second.x) <= bound && std::abs(first.y - second.y) <= bound &&
+                       std::abs(first.z - second.z) <= bound;
+            };
+            const auto supportsSharePoint = [&](const std::vector<SCPoint3d>& firstPoints,
+                                                const std::vector<SCPoint3d>& secondPoints) {
+                return std::any_of(firstPoints.begin(), firstPoints.end(), [&](const SCPoint3d& firstPoint) {
+                    return std::any_of(secondPoints.begin(), secondPoints.end(), [&](const SCPoint3d& secondPoint) {
+                        return pointsMatchAtRoundoff(firstPoint, secondPoint);
+                    });
+                });
+            };
+            const bool contactWitness =
+                (firstMaxPoints.size() > 0U && secondMinPoints.size() > 0U &&
+                 supportsSharePoint(firstMaxPoints, secondMinPoints)) ||
+                (secondMaxPoints.size() > 0U && firstMinPoints.size() > 0U &&
+                 supportsSharePoint(secondMaxPoints, firstMinPoints));
+            return std::isfinite(overlap) && std::isfinite(roundoffBound) &&
+                   (overlap < -roundoffBound || (std::abs(overlap) <= roundoffBound && contactWitness));
+        }
+
+        [[nodiscard]] bool HasNoPositiveConvexIntersection(const SCBrepBody& first,
+                                                           const SCBrepBody& second,
+                                                           const BooleanSolid3d& firstSolid,
+                                                           const BooleanSolid3d& secondSolid,
+                                                           const SCGeometryTolerance3d& tolerance);
+
+        [[nodiscard]] bool TriangleSeparatedFromConvexSolid(const SCTriangle3d& triangle,
+                                                               const BooleanSolid3d& solid,
+                                                               const SCVector3d& candidateAxis,
+                                                               const double distanceEpsilon)
+        {
+            const double axisLength = std::hypot(candidateAxis.x, candidateAxis.y, candidateAxis.z);
+            if (!std::isfinite(axisLength) || axisLength <= 0.0)
+            {
+                return false;
+            }
+            const SCVector3d axis = candidateAxis / axisLength;
+            const SCPoint3d reference = triangle.a;
+            const auto project = [&](const SCPoint3d& point) { return Dot(point - reference, axis); };
+            const std::array<SCPoint3d, 3> trianglePoints{triangle.a, triangle.b, triangle.c};
+            std::array<double, 3> triangleProjections{};
+            for (std::size_t index = 0; index < trianglePoints.size(); ++index)
+            {
+                triangleProjections[index] = project(trianglePoints[index]);
+                if (!std::isfinite(triangleProjections[index]))
+                {
+                    return false;
+                }
+            }
+            const double triangleMin = *std::min_element(triangleProjections.begin(), triangleProjections.end());
+            const double triangleMax = *std::max_element(triangleProjections.begin(), triangleProjections.end());
+            double solidMin = std::numeric_limits<double>::infinity();
+            double solidMax = -std::numeric_limits<double>::infinity();
+            std::vector<SCPoint3d> solidMinPoints;
+            std::vector<SCPoint3d> solidMaxPoints;
+            for (const SCPoint3d& vertex : solid.vertices)
+            {
+                const double value = project(vertex);
+                if (!std::isfinite(value))
+                {
+                    return false;
+                }
+                if (value < solidMin)
+                {
+                    solidMin = value;
+                    solidMinPoints.clear();
+                    solidMinPoints.push_back(vertex);
+                }
+                else if (value == solidMin)
+                {
+                    solidMinPoints.push_back(vertex);
+                }
+                if (value > solidMax)
+                {
+                    solidMax = value;
+                    solidMaxPoints.clear();
+                    solidMaxPoints.push_back(vertex);
+                }
+                else if (value == solidMax)
+                {
+                    solidMaxPoints.push_back(vertex);
+                }
+            }
+            const double scale = std::max({1.0, std::abs(triangleMin), std::abs(triangleMax),
+                                           std::abs(solidMin), std::abs(solidMax)});
+            const double roundoff = 128.0 * std::numeric_limits<double>::epsilon() * scale;
+            const double firstGap = solidMin - triangleMax;
+            const double secondGap = triangleMin - solidMax;
+            const double gap = std::max(firstGap, secondGap);
+            return std::isfinite(gap) && std::isfinite(roundoff) &&
+                   (gap > distanceEpsilon + roundoff || gap >= -roundoff);
+        }
+
+        [[nodiscard]] bool ProvesConvexVolumeDisjointFromBodyBoundary(const SCBrepBody& boundaryBody,
+                                                                       const SCBrepBody& convexBody,
+                                                                       const BooleanSolid3d& convexSolid,
+                                                                       const SCGeometryTolerance3d& tolerance)
+        {
+            const auto coordinate = [](const SCPoint3d& point, const std::size_t axis) {
+                return axis == 0U ? point.x : (axis == 1U ? point.y : point.z);
+            };
+            for (std::size_t axis = 0; axis < 3U; ++axis)
+            {
+                double boundaryMin = std::numeric_limits<double>::infinity();
+                double boundaryMax = -std::numeric_limits<double>::infinity();
+                double convexMin = std::numeric_limits<double>::infinity();
+                double convexMax = -std::numeric_limits<double>::infinity();
+                for (const SCBrepVertex& vertex : boundaryBody.Vertices())
+                {
+                    boundaryMin = std::min(boundaryMin, coordinate(vertex.Point(), axis));
+                    boundaryMax = std::max(boundaryMax, coordinate(vertex.Point(), axis));
+                }
+                for (const SCPoint3d& point : convexSolid.vertices)
+                {
+                    convexMin = std::min(convexMin, coordinate(point, axis));
+                    convexMax = std::max(convexMax, coordinate(point, axis));
+                }
+                const double overlap = std::min(boundaryMax, convexMax) - std::max(boundaryMin, convexMin);
+                const double scale = std::max({1.0, std::abs(boundaryMin), std::abs(boundaryMax),
+                                               std::abs(convexMin), std::abs(convexMax)});
+                const double roundoff = 128.0 * std::numeric_limits<double>::epsilon() * scale;
+                if (std::isfinite(overlap) && overlap > 0.0 && overlap <= roundoff)
+                {
+                    return false;
+                }
+            }
+            const PolyhedronMeshConversion3d converted = ConvertToTriangleMesh(boundaryBody, tolerance);
+            if (!converted.success || !converted.mesh.IsValid(tolerance.distanceEpsilon) ||
+                convexSolid.vertices.size() < 4U || convexSolid.planes.size() < 4U)
+            {
+                return false;
+            }
+            std::vector<SCVector3d> convexEdges;
+            convexEdges.reserve(convexBody.EdgeCount());
+            for (const SCBrepEdge& edge : convexBody.Edges())
+            {
+                if (edge.StartVertexIndex() >= convexBody.VertexCount() ||
+                    edge.EndVertexIndex() >= convexBody.VertexCount())
+                {
+                    return false;
+                }
+                const SCVector3d direction = convexBody.VertexAtRef(edge.EndVertexIndex()).Point() -
+                                             convexBody.VertexAtRef(edge.StartVertexIndex()).Point();
+                const double length = std::hypot(direction.x, direction.y, direction.z);
+                if (!std::isfinite(length) || length <= tolerance.distanceEpsilon)
+                {
+                    return false;
+                }
+                convexEdges.push_back(direction / length);
+            }
+            if (convexEdges.empty())
             {
                 return false;
             }
 
-            for (const SCPlane& firstPlane : firstSolid.planes)
+            for (const TriangleMesh::TriangleIndices& indices : converted.mesh.Triangles())
             {
-                if (std::any_of(secondSolid.planes.begin(), secondSolid.planes.end(), [&](const SCPlane& secondPlane) {
-                        return AreCoplanar(firstPlane, secondPlane, epsilon, angleEpsilon);
-                    }))
+                if (indices[0] >= converted.mesh.VertexCount() || indices[1] >= converted.mesh.VertexCount() ||
+                    indices[2] >= converted.mesh.VertexCount())
+                {
+                    return false;
+                }
+                const SCTriangle3d triangle{converted.mesh.Vertices()[indices[0]],
+                                            converted.mesh.Vertices()[indices[1]],
+                                            converted.mesh.Vertices()[indices[2]]};
+                const SCVector3d firstEdge = triangle.b - triangle.a;
+                const SCVector3d secondEdge = triangle.c - triangle.b;
+                const SCVector3d thirdEdge = triangle.a - triangle.c;
+                bool separated = false;
+                for (const SCPlane& plane : convexSolid.planes)
+                {
+                    if (TriangleSeparatedFromConvexSolid(triangle, convexSolid, plane.normal,
+                                                         tolerance.distanceEpsilon))
+                    {
+                        separated = true;
+                        break;
+                    }
+                }
+                if (!separated && TriangleSeparatedFromConvexSolid(
+                                      triangle, convexSolid, Cross(firstEdge, secondEdge), tolerance.distanceEpsilon))
+                {
+                    separated = true;
+                }
+                for (const SCVector3d& triangleEdge : {firstEdge, secondEdge, thirdEdge})
+                {
+                    if (separated)
+                    {
+                        break;
+                    }
+                    for (const SCVector3d& convexEdge : convexEdges)
+                    {
+                        if (TriangleSeparatedFromConvexSolid(
+                                triangle, convexSolid, Cross(triangleEdge, convexEdge), tolerance.distanceEpsilon))
+                        {
+                            separated = true;
+                            break;
+                        }
+                    }
+                }
+                if (!separated)
                 {
                     return false;
                 }
             }
 
+            SCPoint3d interior{};
+            for (const SCPoint3d& vertex : convexSolid.vertices)
+            {
+                interior.x += vertex.x;
+                interior.y += vertex.y;
+                interior.z += vertex.z;
+            }
+            const double inverseCount = 1.0 / static_cast<double>(convexSolid.vertices.size());
+            interior.x *= inverseCount;
+            interior.y *= inverseCount;
+            interior.z *= inverseCount;
+            for (const SCPlane& plane : convexSolid.planes)
+            {
+                const double distance = plane.SignedDistanceTo(interior, 0.0);
+                if (!std::isfinite(distance) || distance >= -tolerance.distanceEpsilon)
+                {
+                    return false;
+                }
+            }
+            const SCPointContainment3dWithStatus location = LocatePointWithStatus(interior, boundaryBody, tolerance);
+            return location.state == SCGeometryOperationState::HasResult && location.payloadValid &&
+                   location.payload == SCPointContainment3d::Outside;
+        }
+
+        [[nodiscard]] bool TrianglePairHasCertifiedSeparation(const SCTriangle3d& first,
+                                                               const SCTriangle3d& second,
+                                                               const double distanceEpsilon)
+        {
+            const std::array<SCVector3d, 3> firstEdges{first.b - first.a, first.c - first.b, first.a - first.c};
+            const std::array<SCVector3d, 3> secondEdges{second.b - second.a, second.c - second.b,
+                                                        second.a - second.c};
+            const SCVector3d firstNormal = Cross(firstEdges[0], firstEdges[1]);
+            const SCVector3d secondNormal = Cross(secondEdges[0], secondEdges[1]);
+            const auto separates = [&](const SCVector3d& rawAxis) {
+                const double length = std::hypot(rawAxis.x, rawAxis.y, rawAxis.z);
+                if (!std::isfinite(length) || length <= 0.0)
+                {
+                    return false;
+                }
+                const SCVector3d axis = rawAxis / length;
+                const auto project = [&](const SCPoint3d& point) { return Dot(point - first.a, axis); };
+                const std::array<double, 3> firstProjection{project(first.a), project(first.b), project(first.c)};
+                const std::array<double, 3> secondProjection{project(second.a), project(second.b), project(second.c)};
+                if (!std::all_of(firstProjection.begin(), firstProjection.end(), [](double value) {
+                        return std::isfinite(value);
+                    }) ||
+                    !std::all_of(secondProjection.begin(), secondProjection.end(), [](double value) {
+                        return std::isfinite(value);
+                    }))
+                {
+                    return false;
+                }
+                const double firstMin = *std::min_element(firstProjection.begin(), firstProjection.end());
+                const double firstMax = *std::max_element(firstProjection.begin(), firstProjection.end());
+                const double secondMin = *std::min_element(secondProjection.begin(), secondProjection.end());
+                const double secondMax = *std::max_element(secondProjection.begin(), secondProjection.end());
+                const double scale = std::max({1.0, std::abs(firstMin), std::abs(firstMax),
+                                               std::abs(secondMin), std::abs(secondMax)});
+                const double roundoff = 64.0 * std::numeric_limits<double>::epsilon() * scale;
+                const double gap = std::max(secondMin - firstMax, firstMin - secondMax);
+                return std::isfinite(gap) && std::isfinite(roundoff) && gap > distanceEpsilon + roundoff;
+            };
+
+            if (separates(firstNormal) || separates(secondNormal))
+            {
+                return true;
+            }
+            for (const SCVector3d& firstEdge : firstEdges)
+            {
+                if (separates(Cross(firstNormal, firstEdge)))
+                {
+                    return true;
+                }
+            }
+            for (const SCVector3d& secondEdge : secondEdges)
+            {
+                if (separates(Cross(secondNormal, secondEdge)))
+                {
+                    return true;
+                }
+            }
+            for (const SCVector3d& firstEdge : firstEdges)
+            {
+                for (const SCVector3d& secondEdge : secondEdges)
+                {
+                    if (separates(Cross(firstEdge, secondEdge)))
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        [[nodiscard]] bool TryFindInteriorWitness(const SCBrepBody& body,
+                                                   const TriangleMesh& mesh,
+                                                   const SCGeometryTolerance3d& tolerance,
+                                                   SCPoint3d& witness)
+        {
+            for (const TriangleMesh::TriangleIndices& indices : mesh.Triangles())
+            {
+                const SCTriangle3d triangle{mesh.Vertices()[indices[0]], mesh.Vertices()[indices[1]],
+                                            mesh.Vertices()[indices[2]]};
+                const SCVector3d rawNormal = Cross(triangle.b - triangle.a, triangle.c - triangle.a);
+                const double normalLength = std::hypot(rawNormal.x, rawNormal.y, rawNormal.z);
+                if (!std::isfinite(normalLength) || normalLength <= 0.0)
+                {
+                    continue;
+                }
+                const SCVector3d normal = rawNormal / normalLength;
+                const SCPoint3d center{(triangle.a.x + triangle.b.x + triangle.c.x) / 3.0,
+                                       (triangle.a.y + triangle.b.y + triangle.c.y) / 3.0,
+                                       (triangle.a.z + triangle.b.z + triangle.c.z) / 3.0};
+                const double coordinateScale = std::max({1.0, std::abs(center.x), std::abs(center.y), std::abs(center.z)});
+                const double offset = std::max(4.0 * tolerance.distanceEpsilon,
+                                               256.0 * std::numeric_limits<double>::epsilon() * coordinateScale);
+                for (const double side : {-1.0, 1.0})
+                {
+                    const SCPoint3d candidate = center + normal * (side * offset);
+                    const SCPointContainment3dWithStatus location = LocatePointWithStatus(candidate, body, tolerance);
+                    if (location.state == SCGeometryOperationState::HasResult && location.payloadValid &&
+                        location.payload == SCPointContainment3d::Inside)
+                    {
+                        witness = candidate;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        [[nodiscard]] bool ProvesBodyBoundariesDisjoint(const SCBrepBody& first,
+                                                         const SCBrepBody& second,
+                                                         const SCGeometryTolerance3d& tolerance)
+        {
+            const PolyhedronMeshConversion3d firstMesh = ConvertToTriangleMesh(first, tolerance);
+            const PolyhedronMeshConversion3d secondMesh = ConvertToTriangleMesh(second, tolerance);
+            if (!firstMesh.success || !secondMesh.success ||
+                !firstMesh.mesh.IsValid(tolerance.distanceEpsilon) ||
+                !secondMesh.mesh.IsValid(tolerance.distanceEpsilon))
+            {
+                return false;
+            }
+            for (const TriangleMesh::TriangleIndices& firstIndices : firstMesh.mesh.Triangles())
+            {
+                const SCTriangle3d firstTriangle{firstMesh.mesh.Vertices()[firstIndices[0]],
+                                                 firstMesh.mesh.Vertices()[firstIndices[1]],
+                                                 firstMesh.mesh.Vertices()[firstIndices[2]]};
+                for (const TriangleMesh::TriangleIndices& secondIndices : secondMesh.mesh.Triangles())
+                {
+                    const SCTriangle3d secondTriangle{secondMesh.mesh.Vertices()[secondIndices[0]],
+                                                      secondMesh.mesh.Vertices()[secondIndices[1]],
+                                                      secondMesh.mesh.Vertices()[secondIndices[2]]};
+                    if (!TrianglePairHasCertifiedSeparation(firstTriangle, secondTriangle,
+                                                            tolerance.distanceEpsilon))
+                    {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+
+        [[nodiscard]] bool ProvesDisjointBodyBoundaries(const SCBrepBody& first,
+                                                         const SCBrepBody& second,
+                                                         const SCGeometryTolerance3d& tolerance)
+        {
+            if (!ProvesBodyBoundariesDisjoint(first, second, tolerance))
+            {
+                return false;
+            }
+            const PolyhedronMeshConversion3d firstMesh = ConvertToTriangleMesh(first, tolerance);
+            const PolyhedronMeshConversion3d secondMesh = ConvertToTriangleMesh(second, tolerance);
+            if (!firstMesh.success || !secondMesh.success)
+            {
+                return false;
+            }
+            SCPoint3d firstWitness{};
+            SCPoint3d secondWitness{};
+            if (!TryFindInteriorWitness(first, firstMesh.mesh, tolerance, firstWitness) ||
+                !TryFindInteriorWitness(second, secondMesh.mesh, tolerance, secondWitness))
+            {
+                return false;
+            }
+            const SCPointContainment3dWithStatus firstInSecond = LocatePointWithStatus(firstWitness, second, tolerance);
+            const SCPointContainment3dWithStatus secondInFirst = LocatePointWithStatus(secondWitness, first, tolerance);
+            return firstInSecond.state == SCGeometryOperationState::HasResult && firstInSecond.payloadValid &&
+                   secondInFirst.state == SCGeometryOperationState::HasResult && secondInFirst.payloadValid &&
+                   firstInSecond.payload == SCPointContainment3d::Outside &&
+                   secondInFirst.payload == SCPointContainment3d::Outside;
+        }
+
+        [[nodiscard]] bool ProvesNoPositiveIntersection(const SCBrepBody& first,
+                                                         const SCBrepBody& second,
+                                                         const SCGeometryTolerance3d& tolerance)
+        {
+            std::array<double, 3> firstMin{std::numeric_limits<double>::infinity(),
+                                           std::numeric_limits<double>::infinity(),
+                                           std::numeric_limits<double>::infinity()};
+            std::array<double, 3> firstMax{-std::numeric_limits<double>::infinity(),
+                                           -std::numeric_limits<double>::infinity(),
+                                           -std::numeric_limits<double>::infinity()};
+            std::array<double, 3> secondMin{std::numeric_limits<double>::infinity(),
+                                            std::numeric_limits<double>::infinity(),
+                                            std::numeric_limits<double>::infinity()};
+            std::array<double, 3> secondMax{-std::numeric_limits<double>::infinity(),
+                                            -std::numeric_limits<double>::infinity(),
+                                            -std::numeric_limits<double>::infinity()};
+            const auto includeVertices = [](const SCBrepBody& body,
+                                            std::array<double, 3>& minimum,
+                                            std::array<double, 3>& maximum) {
+                if (body.VertexCount() == 0U)
+                {
+                    return false;
+                }
+                for (const SCBrepVertex& vertex : body.Vertices())
+                {
+                    const SCPoint3d& point = vertex.Point();
+                    const std::array<double, 3> coordinates{point.x, point.y, point.z};
+                    for (std::size_t axis = 0; axis < coordinates.size(); ++axis)
+                    {
+                        if (!std::isfinite(coordinates[axis]))
+                        {
+                            return false;
+                        }
+                        minimum[axis] = std::min(minimum[axis], coordinates[axis]);
+                        maximum[axis] = std::max(maximum[axis], coordinates[axis]);
+                    }
+                }
+                return true;
+            };
+            if (includeVertices(first, firstMin, firstMax) && includeVertices(second, secondMin, secondMax))
+            {
+                for (std::size_t axis = 0; axis < firstMin.size(); ++axis)
+                {
+                    const double overlap = std::min(firstMax[axis], secondMax[axis]) -
+                                           std::max(firstMin[axis], secondMin[axis]);
+                    if (std::isfinite(overlap) && overlap <= 0.0)
+                    {
+                        return true;
+                    }
+                    const double scale = std::max({1.0, std::abs(firstMin[axis]), std::abs(firstMax[axis]),
+                                                   std::abs(secondMin[axis]), std::abs(secondMax[axis])});
+                    const double roundoff = 128.0 * std::numeric_limits<double>::epsilon() * scale;
+                    if (std::isfinite(overlap) && overlap > 0.0 && overlap <= roundoff)
+                    {
+                        return false;
+                    }
+                }
+            }
+
+            BooleanSolid3d firstSolid;
+            BooleanSolid3d secondSolid;
+            const bool firstIsConvex = TryBuildBooleanSolid(first, tolerance, firstSolid);
+            const bool secondIsConvex = TryBuildBooleanSolid(second, tolerance, secondSolid);
+            if (firstIsConvex && secondIsConvex &&
+                HasNoPositiveConvexIntersection(first, second, firstSolid, secondSolid, tolerance))
+            {
+                return true;
+            }
+            if (ProvesDisjointBodyBoundaries(first, second, tolerance))
+            {
+                return true;
+            }
+            return (firstIsConvex && ProvesConvexVolumeDisjointFromBodyBoundary(
+                                         second, first, firstSolid, tolerance)) ||
+                   (secondIsConvex && ProvesConvexVolumeDisjointFromBodyBoundary(
+                                          first, second, secondSolid, tolerance));
+        }
+
+        [[nodiscard]] bool HasNoPositiveConvexIntersection(const SCBrepBody& first,
+                                                           const SCBrepBody& second,
+                                                           const BooleanSolid3d& firstSolid,
+                                                           const BooleanSolid3d& secondSolid,
+                                                           const SCGeometryTolerance3d& tolerance)
+        {
+            const auto separates = [&](const SCVector3d& candidateAxis) {
+                const double length = std::hypot(candidateAxis.x, candidateAxis.y, candidateAxis.z);
+                if (!std::isfinite(length) || length <= tolerance.angleEpsilon)
+                {
+                    return false;
+                }
+                const SCVector3d axis = candidateAxis / length;
+                return axis.IsValid() &&
+                       HasSeparatingAxis(firstSolid, secondSolid, axis);
+            };
+            for (const SCPlane& plane : firstSolid.planes)
+            {
+                if (separates(plane.normal))
+                {
+                    return true;
+                }
+            }
+            for (const SCPlane& plane : secondSolid.planes)
+            {
+                if (separates(plane.normal))
+                {
+                    return true;
+                }
+            }
+
+            std::vector<SCVector3d> firstEdges;
+            std::vector<SCVector3d> secondEdges;
+            const auto collectEdgeDirections = [&](const SCBrepBody& body, std::vector<SCVector3d>& directions) {
+                directions.reserve(body.EdgeCount());
+                for (const SCBrepEdge& edge : body.Edges())
+                {
+                    if (edge.StartVertexIndex() >= body.VertexCount() || edge.EndVertexIndex() >= body.VertexCount())
+                    {
+                        return false;
+                    }
+                    const SCVector3d delta = body.VertexAtRef(edge.EndVertexIndex()).Point() -
+                                             body.VertexAtRef(edge.StartVertexIndex()).Point();
+                    const double length = std::hypot(delta.x, delta.y, delta.z);
+                    if (!std::isfinite(length) || length <= tolerance.distanceEpsilon)
+                    {
+                        return false;
+                    }
+                    directions.push_back(delta / length);
+                }
+                return !directions.empty();
+            };
+            if (!collectEdgeDirections(first, firstEdges) || !collectEdgeDirections(second, secondEdges))
+            {
+                return false;
+            }
+            for (const SCVector3d& firstEdge : firstEdges)
+            {
+                for (const SCVector3d& secondEdge : secondEdges)
+                {
+                    const SCVector3d edgeAxis = Cross(firstEdge, secondEdge);
+                    const double length = std::hypot(edgeAxis.x, edgeAxis.y, edgeAxis.z);
+                    if (!std::isfinite(length))
+                    {
+                        return false;
+                    }
+                    if (length > tolerance.angleEpsilon && separates(edgeAxis))
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        struct ContactPoint2d
+        {
+            double x{0.0};
+            double y{0.0};
+        };
+
+        [[nodiscard]] double SignedArea2d(const std::vector<ContactPoint2d>& polygon)
+        {
+            double twiceArea = 0.0;
+            for (std::size_t index = 0; index < polygon.size(); ++index)
+            {
+                const ContactPoint2d& current = polygon[index];
+                const ContactPoint2d& next = polygon[(index + 1) % polygon.size()];
+                twiceArea += current.x * next.y - current.y * next.x;
+            }
+            return 0.5 * twiceArea;
+        }
+
+        [[nodiscard]] double Cross2d(const ContactPoint2d& edgeStart,
+                                     const ContactPoint2d& edgeEnd,
+                                     const ContactPoint2d& point)
+        {
+            return (edgeEnd.x - edgeStart.x) * (point.y - edgeStart.y) -
+                   (edgeEnd.y - edgeStart.y) * (point.x - edgeStart.x);
+        }
+
+        [[nodiscard]] std::vector<ContactPoint2d> ClipConvexPolygon2d(
+            std::vector<ContactPoint2d> subject,
+            const std::vector<ContactPoint2d>& clip,
+            const double distanceEpsilon)
+        {
+            const double clipOrientation = SignedArea2d(clip) >= 0.0 ? 1.0 : -1.0;
+            for (std::size_t edgeIndex = 0; edgeIndex < clip.size() && !subject.empty(); ++edgeIndex)
+            {
+                const ContactPoint2d edgeStart = clip[edgeIndex];
+                const ContactPoint2d edgeEnd = clip[(edgeIndex + 1) % clip.size()];
+                const double edgeLength = std::hypot(edgeEnd.x - edgeStart.x, edgeEnd.y - edgeStart.y);
+                const double sideTolerance = distanceEpsilon * edgeLength;
+                if (!std::isfinite(edgeLength) || !std::isfinite(sideTolerance) || edgeLength == 0.0)
+                {
+                    return {};
+                }
+                std::vector<ContactPoint2d> output;
+                output.reserve(subject.size() + 1U);
+                ContactPoint2d previous = subject.back();
+                double previousSide = clipOrientation * Cross2d(edgeStart, edgeEnd, previous);
+                bool previousInside = previousSide >= -sideTolerance;
+                for (const ContactPoint2d& current : subject)
+                {
+                    const double currentSide = clipOrientation * Cross2d(edgeStart, edgeEnd, current);
+                    const bool currentInside = currentSide >= -sideTolerance;
+                    if (currentInside != previousInside)
+                    {
+                        const double denominator = previousSide - currentSide;
+                        if (std::isfinite(denominator) && denominator != 0.0)
+                        {
+                            const double parameter = previousSide / denominator;
+                            output.push_back({previous.x + parameter * (current.x - previous.x),
+                                              previous.y + parameter * (current.y - previous.y)});
+                        }
+                    }
+                    if (currentInside)
+                    {
+                        output.push_back(current);
+                    }
+                    previous = current;
+                    previousSide = currentSide;
+                    previousInside = currentInside;
+                }
+                subject = std::move(output);
+            }
+            return subject;
+        }
+
+        [[nodiscard]] bool HasPositiveAreaFaceContact(const SCBrepBody& first,
+                                                       const SCBrepBody& second,
+                                                       const SCGeometryTolerance3d& tolerance)
+        {
+            const auto appendProjected = [&](const SCBrepBody& body,
+                                             const SCBrepFace& face,
+                                             const SCPlane& referencePlane,
+                                             const SCVector3d& u,
+                                             const SCVector3d& v,
+                                             std::vector<ContactPoint2d>& polygon) {
+                std::vector<SCPoint3d> vertices;
+                if (!Detail::AppendLoopVertices(body, face.OuterLoopRef(), vertices, tolerance.distanceEpsilon) ||
+                    vertices.size() < 3U)
+                {
+                    return false;
+                }
+                polygon.reserve(vertices.size());
+                for (const SCPoint3d& point : vertices)
+                {
+                    const SCVector3d delta = point - referencePlane.origin;
+                    const double x = Dot(delta, u);
+                    const double y = Dot(delta, v);
+                    if (!std::isfinite(x) || !std::isfinite(y))
+                    {
+                        return false;
+                    }
+                    polygon.push_back({x, y});
+                }
+                return std::isfinite(SignedArea2d(polygon)) && std::abs(SignedArea2d(polygon)) > 0.0;
+            };
+
+            for (const SCBrepFace& firstFace : first.ShellAtRef(0).Faces())
+            {
+                const auto* firstSurface = dynamic_cast<const SCPlaneSurface*>(firstFace.SupportSurface());
+                SCPlane firstPlane;
+                if (firstSurface == nullptr || firstFace.HoleCount() != 0 ||
+                    !Detail::TryActualPlane(*firstSurface, tolerance, firstPlane))
+                {
+                    continue;
+                }
+                const SCVector3d normal = firstPlane.UnitNormal(tolerance.distanceEpsilon);
+                if (!normal.IsValid())
+                {
+                    continue;
+                }
+                const SCVector3d referenceAxis = std::abs(normal.x) < 0.8 ? SCVector3d{1.0, 0.0, 0.0}
+                                                                           : SCVector3d{0.0, 1.0, 0.0};
+                const SCVector3d rawU = Cross(referenceAxis, normal);
+                const double uLength = std::hypot(rawU.x, rawU.y, rawU.z);
+                if (!std::isfinite(uLength) || uLength <= tolerance.angleEpsilon)
+                {
+                    continue;
+                }
+                const SCVector3d u = rawU / uLength;
+                const SCVector3d v = Cross(normal, u);
+                std::vector<ContactPoint2d> firstPolygon;
+                if (!appendProjected(first, firstFace, firstPlane, u, v, firstPolygon))
+                {
+                    continue;
+                }
+                for (const SCBrepFace& secondFace : second.ShellAtRef(0).Faces())
+                {
+                    const auto* secondSurface = dynamic_cast<const SCPlaneSurface*>(secondFace.SupportSurface());
+                    SCPlane secondPlane;
+                    if (secondSurface == nullptr || secondFace.HoleCount() != 0 ||
+                        !Detail::TryActualPlane(*secondSurface, tolerance, secondPlane))
+                    {
+                        continue;
+                    }
+                    const double supportScale = std::max({1.0,
+                                                          std::abs(firstPlane.origin.x),
+                                                          std::abs(firstPlane.origin.y),
+                                                          std::abs(firstPlane.origin.z),
+                                                          std::abs(secondPlane.origin.x),
+                                                          std::abs(secondPlane.origin.y),
+                                                          std::abs(secondPlane.origin.z)});
+                    const double supportRoundoffBound =
+                        16.0 * std::numeric_limits<double>::epsilon() * supportScale;
+                    if (!std::isfinite(supportRoundoffBound) ||
+                        !AreCoplanar(firstPlane, secondPlane, supportRoundoffBound, tolerance.angleEpsilon) ||
+                        Dot(normal, secondPlane.UnitNormal(tolerance.distanceEpsilon)) >= 0.0)
+                    {
+                        continue;
+                    }
+                    std::vector<ContactPoint2d> secondPolygon;
+                    if (!appendProjected(second, secondFace, firstPlane, u, v, secondPolygon))
+                    {
+                        continue;
+                    }
+                    const std::vector<ContactPoint2d> overlap =
+                        ClipConvexPolygon2d(firstPolygon, secondPolygon, tolerance.distanceEpsilon);
+                    if (overlap.size() < 3U)
+                    {
+                        continue;
+                    }
+                    double scale = 0.0;
+                    for (std::size_t index = 0; index < overlap.size(); ++index)
+                    {
+                        const ContactPoint2d& point = overlap[index];
+                        const ContactPoint2d& next = overlap[(index + 1) % overlap.size()];
+                        scale = std::max(scale, std::hypot(next.x - point.x, next.y - point.y));
+                    }
+                    const double areaThreshold = tolerance.distanceEpsilon * scale;
+                    const double area = std::abs(SignedArea2d(overlap));
+                    if (std::isfinite(area) && std::isfinite(areaThreshold) && area > areaThreshold)
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        [[nodiscard]] ConvexIntersectionAttempt TryBuildConvexIntersection(
+            const SCBrepBody& first,
+            const SCBrepBody& second,
+            const SCGeometryTolerance3d& tolerance,
+            SCBrepBody& result)
+        {
+            const double epsilon = tolerance.distanceEpsilon;
+            const double angleEpsilon = tolerance.angleEpsilon;
+            BooleanSolid3d firstSolid;
+            BooleanSolid3d secondSolid;
+            if (!TryBuildBooleanSolid(first, tolerance, firstSolid) ||
+                !TryBuildBooleanSolid(second, tolerance, secondSolid))
+            {
+                return ConvexIntersectionAttempt::Unsupported;
+            }
+
+            const auto hasAxisAlignedPlanes = [&](const BooleanSolid3d& solid) {
+                return std::all_of(solid.planes.begin(), solid.planes.end(), [&](const SCPlane& plane) {
+                    const double x = std::abs(plane.normal.x);
+                    const double y = std::abs(plane.normal.y);
+                    const double z = std::abs(plane.normal.z);
+                    return (x >= 1.0 - angleEpsilon && y <= angleEpsilon && z <= angleEpsilon) ||
+                           (y >= 1.0 - angleEpsilon && x <= angleEpsilon && z <= angleEpsilon) ||
+                           (z >= 1.0 - angleEpsilon && x <= angleEpsilon && y <= angleEpsilon);
+                });
+            };
+            if (hasAxisAlignedPlanes(firstSolid) && hasAxisAlignedPlanes(secondSolid))
+            {
+                for (std::size_t axis = 0; axis < 3U; ++axis)
+                {
+                    const auto coordinate = [axis](const SCPoint3d& point) {
+                        return axis == 0U ? point.x : (axis == 1U ? point.y : point.z);
+                    };
+                    double firstMin = std::numeric_limits<double>::infinity();
+                    double firstMax = -std::numeric_limits<double>::infinity();
+                    double secondMin = std::numeric_limits<double>::infinity();
+                    double secondMax = -std::numeric_limits<double>::infinity();
+                    for (const SCPoint3d& point : firstSolid.vertices)
+                    {
+                        firstMin = std::min(firstMin, coordinate(point));
+                        firstMax = std::max(firstMax, coordinate(point));
+                    }
+                    for (const SCPoint3d& point : secondSolid.vertices)
+                    {
+                        secondMin = std::min(secondMin, coordinate(point));
+                        secondMax = std::max(secondMax, coordinate(point));
+                    }
+                    const double overlap = std::min(firstMax, secondMax) - std::max(firstMin, secondMin);
+                    const double scale = std::max({1.0, std::abs(firstMin), std::abs(firstMax),
+                                                   std::abs(secondMin), std::abs(secondMax)});
+                    const double roundoff = 64.0 * std::numeric_limits<double>::epsilon() * scale;
+                    if (std::isfinite(overlap) && overlap > 0.0 && overlap <= roundoff)
+                    {
+                        return ConvexIntersectionAttempt::Unsupported;
+                    }
+                }
+            }
+
+            if (HasNoPositiveConvexIntersection(first, second, firstSolid, secondSolid, tolerance))
+            {
+                return ConvexIntersectionAttempt::Empty;
+            }
+
             std::vector<SCPlane> planes = firstSolid.planes;
-            planes.insert(planes.end(), secondSolid.planes.begin(), secondSolid.planes.end());
+            for (const SCPlane& secondPlane : secondSolid.planes)
+            {
+                bool redundant = false;
+                for (const SCPlane& existingPlane : planes)
+                {
+                    if (!AreCoplanar(existingPlane, secondPlane, epsilon, angleEpsilon))
+                    {
+                        continue;
+                    }
+                    const double alignment = Dot(existingPlane.normal, secondPlane.normal);
+                    const double coordinateScale =
+                        std::max({1.0, std::abs(existingPlane.origin.x), std::abs(existingPlane.origin.y),
+                                  std::abs(existingPlane.origin.z), std::abs(secondPlane.origin.x),
+                                  std::abs(secondPlane.origin.y), std::abs(secondPlane.origin.z)});
+                    const double roundoff =
+                        128.0 * std::numeric_limits<double>::epsilon() * coordinateScale;
+                    const double offset = std::abs(existingPlane.SignedDistanceTo(secondPlane.origin, 0.0));
+                    if (!std::isfinite(alignment) || !std::isfinite(roundoff) || !std::isfinite(offset) ||
+                        offset > roundoff)
+                    {
+                        return ConvexIntersectionAttempt::Unsupported;
+                    }
+                    if (alignment < 0.0)
+                    {
+                        return ConvexIntersectionAttempt::Empty;
+                    }
+                    redundant = true;
+                    break;
+                }
+                if (!redundant)
+                {
+                    planes.push_back(secondPlane);
+                }
+            }
             std::vector<SCPoint3d> vertices;
             for (std::size_t firstIndex = 0; firstIndex < planes.size(); ++firstIndex)
             {
@@ -424,7 +1577,7 @@ namespace Geometry
             }
             if (vertices.size() < 4)
             {
-                return false;
+                return ConvexIntersectionAttempt::NumericalUncertainty;
             }
 
             std::vector<PolyhedronFace3d> faces;
@@ -433,7 +1586,8 @@ namespace Geometry
                 std::vector<SCPoint3d> faceVertices;
                 for (const SCPoint3d& vertex : vertices)
                 {
-                    if (std::abs(plane.SignedDistanceTo(vertex, epsilon)) <= epsilon && !HasPoint(faceVertices, vertex, epsilon))
+                    if (std::abs(plane.SignedDistanceTo(vertex, epsilon)) <= epsilon &&
+                        !HasPoint(faceVertices, vertex, epsilon))
                     {
                         faceVertices.push_back(vertex);
                     }
@@ -461,7 +1615,7 @@ namespace Geometry
                 const SCVector3d vAxis = Cross(normal, uAxis).Normalized(epsilon);
                 if (!uAxis.IsValid() || !vAxis.IsValid())
                 {
-                    return false;
+                    return ConvexIntersectionAttempt::NumericalUncertainty;
                 }
                 std::sort(faceVertices.begin(), faceVertices.end(), [&](const SCPoint3d& left, const SCPoint3d& right) {
                     const SCVector3d leftOffset = left - faceCenter;
@@ -473,15 +1627,19 @@ namespace Geometry
             }
 
             const PolyhedronBrepBodyConversion3d converted = ConvertToBrepBody(PolyhedronBody(std::move(faces)), epsilon);
-            if (!converted.success || !IsClosedManifoldSingleShell(converted.body, epsilon)) return false;
-            const auto smallVolume=Detail::MagnitudeWithinPower(Geometry::Volume(converted.body, epsilon),epsilon,3);
+            if (!converted.success ||
+                !IsClosedManifoldSingleShell(converted.body, tolerance))
+            {
+                return ConvexIntersectionAttempt::NumericalUncertainty;
+            }
+            const auto smallVolume = Detail::MagnitudeWithinPower(Geometry::Volume(converted.body, epsilon), epsilon, 3);
             if (!smallVolume || *smallVolume)
             {
-                return false;
+                return ConvexIntersectionAttempt::NumericalUncertainty;
             }
 
             result = converted.body;
-            return true;
+            return ConvexIntersectionAttempt::Success;
         }
 
         [[nodiscard]] BodyBooleanResult3d MakeMultiBodyResult(std::vector<SCBrepBody> bodies, const char* message)
@@ -503,6 +1661,485 @@ namespace Geometry
             result.producedEmptyResult = true;
             result.message = message;
             return result;
+        }
+
+        [[nodiscard]] BodyBooleanResult3d ValidateBooleanResult(BodyBooleanResult3d result,
+                                                                 const SCGeometryTolerance3d& tolerance)
+        {
+            if (result.issue != BodyBooleanIssue3d::None)
+            {
+                result.body = SCBrepBody{};
+                result.bodies.clear();
+                result.producedEmptyResult = false;
+                return result;
+            }
+
+            const bool hasBody = result.body.FaceCount() > 0;
+            const bool hasBodies = !result.bodies.empty();
+            const unsigned int payloadKinds = static_cast<unsigned int>(hasBody) +
+                                              static_cast<unsigned int>(hasBodies) +
+                                              static_cast<unsigned int>(result.producedEmptyResult);
+            if (payloadKinds != 1U || (hasBody && !IsClosedManifold(result.body, tolerance)) ||
+                (hasBodies && result.bodies.size() < 2U))
+            {
+                BodyBooleanResult3d uncertain = MakeNumericalUncertaintyResult();
+                uncertain.message += " Result payload shape or shell topology validation failed.";
+                return uncertain;
+            }
+
+            const auto hasPositiveFiniteVolume = [&](const SCBrepBody& body) {
+                const double volume = Geometry::Volume(body, tolerance);
+                return IsClosedManifold(body, tolerance) && std::isfinite(volume) && volume > 0.0;
+            };
+            if ((hasBody && !hasPositiveFiniteVolume(result.body)) ||
+                (hasBodies && !std::all_of(result.bodies.begin(), result.bodies.end(), hasPositiveFiniteVolume)))
+            {
+                BodyBooleanResult3d uncertain = MakeNumericalUncertaintyResult();
+                uncertain.message += " Result component volume validation failed.";
+                return uncertain;
+            }
+            return result;
+        }
+
+        [[nodiscard]] BodyBooleanResult3d RunGeneralPlanarCsg(const SCBrepBody& first,
+                                                               const SCBrepBody& second,
+                                                               const BodyBooleanOptions3d& options,
+                                                               Detail::PlanarBodyCsgOperation3d operation)
+        {
+            const auto uncertain = [](const std::string& reason) {
+                BodyBooleanResult3d result = MakeNumericalUncertaintyResult();
+                result.message += std::string(" Verification stage: ") + reason + ".";
+                return result;
+            };
+            const Detail::PlanarBodyCsgResult3d csg =
+                Detail::RunPlanarBodyCsg3d(first, second, operation, options.tolerance);
+            if (!csg.success)
+            {
+                if (operation == Detail::PlanarBodyCsgOperation3d::Intersection &&
+                    csg.diagnostic == "splitter returned an unproven empty boundary" &&
+                    ProvesNoPositiveIntersection(first, second, options.tolerance))
+                {
+                    return MakeEmptyResult("Triangle/convex separation and an exterior interior witness proved the regularized intersection empty.");
+                }
+                BodyBooleanResult3d result = MakeNumericalUncertaintyResult();
+                if (!csg.diagnostic.empty())
+                {
+                    result.message += " Internal CSG stage: " + csg.diagnostic + ".";
+                }
+                return result;
+            }
+            if (csg.producedEmptyResult)
+            {
+                return MakeEmptyResult("The planar CSG kernel proved that the regularized result is empty.");
+            }
+            if (csg.bodies.empty())
+            {
+                return uncertain("empty payload contract");
+            }
+
+            const auto evaluateMembership = [&](const SCPoint3d& point, bool& inside) {
+                const SCPointContainment3dWithStatus firstLocation =
+                    LocatePointWithStatus(point, first, options.tolerance);
+                const SCPointContainment3dWithStatus secondLocation =
+                    LocatePointWithStatus(point, second, options.tolerance);
+                if (firstLocation.state != SCGeometryOperationState::HasResult || !firstLocation.payloadValid ||
+                    secondLocation.state != SCGeometryOperationState::HasResult || !secondLocation.payloadValid ||
+                    firstLocation.payload == SCPointContainment3d::OnBoundary ||
+                    secondLocation.payload == SCPointContainment3d::OnBoundary)
+                {
+                    return false;
+                }
+                const bool inFirst = firstLocation.payload == SCPointContainment3d::Inside;
+                const bool inSecond = secondLocation.payload == SCPointContainment3d::Inside;
+                switch (operation)
+                {
+                    case Detail::PlanarBodyCsgOperation3d::Union:
+                        inside = inFirst || inSecond;
+                        break;
+                    case Detail::PlanarBodyCsgOperation3d::Intersection:
+                        inside = inFirst && inSecond;
+                        break;
+                    case Detail::PlanarBodyCsgOperation3d::Difference:
+                        inside = inFirst && !inSecond;
+                        break;
+                }
+                return true;
+            };
+            for (const SCBrepBody& body : csg.bodies)
+            {
+                for (const SCBrepShell& shell : body.Shells())
+                {
+                    for (const SCBrepFace& face : shell.Faces())
+                    {
+                        const auto* planeSurface = dynamic_cast<const SCPlaneSurface*>(face.SupportSurface());
+                        if (planeSurface == nullptr)
+                        {
+                            return uncertain("boundary coverage face support");
+                        }
+                        const SCVector3d supportNormal =
+                            planeSurface->SupportPlane().UnitNormal(options.tolerance.distanceEpsilon);
+                        if (!supportNormal.IsValid())
+                        {
+                            return uncertain("boundary coverage support normal");
+                        }
+                        const auto collectLoopPoints = [&](const SCBrepLoop& loop, std::vector<SCPoint3d>& points) {
+                            points.clear();
+                            points.reserve(loop.CoedgeCount());
+                            for (const SCBrepCoedge& coedge : loop.Coedges())
+                            {
+                                std::size_t startVertex = 0;
+                                std::size_t endVertex = 0;
+                                if (!Detail::TryGetCoedgeVertexIndices(body.Edges(), body.VertexCount(), coedge,
+                                                                       startVertex, endVertex))
+                                {
+                                    return false;
+                                }
+                                points.push_back(body.VertexAtRef(startVertex).Point());
+                            }
+                            return points.size() >= 3U;
+                        };
+                        std::vector<SCPoint3d> outerPoints;
+                        if (!collectLoopPoints(face.OuterLoopRef(), outerPoints))
+                        {
+                            return uncertain("boundary coverage outer loop topology");
+                        }
+                        std::vector<PolyhedronLoop3d> holeLoops;
+                        holeLoops.reserve(face.HoleCount());
+                        for (const SCBrepLoop& hole : face.HoleLoops())
+                        {
+                            std::vector<SCPoint3d> holePoints;
+                            if (!collectLoopPoints(hole, holePoints))
+                            {
+                                return uncertain("boundary coverage hole loop topology");
+                            }
+                            holeLoops.emplace_back(std::move(holePoints));
+                        }
+                        const PolyhedronFace3d polygonFace(planeSurface->SupportPlane(),
+                                                           PolyhedronLoop3d(std::move(outerPoints)),
+                                                           std::move(holeLoops));
+                        const PolyhedronMeshConversion3d faceMesh =
+                            ConvertToTriangleMesh(polygonFace, options.tolerance.distanceEpsilon);
+                        if (!faceMesh.success || faceMesh.mesh.TriangleCount() == 0U)
+                        {
+                            return uncertain("boundary coverage face triangulation");
+                        }
+                        for (std::size_t triangleIndex = 0;
+                             triangleIndex < faceMesh.mesh.TriangleCount();
+                             ++triangleIndex)
+                        {
+                            bool provenTriangle = false;
+                            std::string witnessFailure;
+                            const SCTriangle3d triangle = faceMesh.mesh.TriangleAt(triangleIndex);
+                            constexpr std::array<std::array<double, 3>, 7> barycentricSamples{{
+                                {1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0}, {0.6, 0.2, 0.2},
+                                {0.2, 0.6, 0.2}, {0.2, 0.2, 0.6},
+                                {0.3713906763541037, 0.52999894000318, 0.0986103836427163},
+                                {0.52999894000318, 0.0986103836427163, 0.3713906763541037},
+                                {0.0986103836427163, 0.3713906763541037, 0.52999894000318}}};
+                            for (const auto& weights : barycentricSamples)
+                            {
+                                const SCPoint3d sample{triangle.a.x * weights[0] + triangle.b.x * weights[1] +
+                                                           triangle.c.x * weights[2],
+                                                       triangle.a.y * weights[0] + triangle.b.y * weights[1] +
+                                                           triangle.c.y * weights[2],
+                                                       triangle.a.z * weights[0] + triangle.b.z * weights[1] +
+                                                           triangle.c.z * weights[2]};
+                                const double coordinateScale = std::max({1.0, std::abs(sample.x), std::abs(sample.y),
+                                                                         std::abs(sample.z)});
+                                const double edgeScale = std::min({(triangle.b - triangle.a).Length(),
+                                                                   (triangle.c - triangle.b).Length(),
+                                                                   (triangle.a - triangle.c).Length()});
+                                if (!sample.IsValid() || !std::isfinite(edgeScale) || edgeScale <= 0.0)
+                                {
+                                    return uncertain("boundary coverage triangle witness construction");
+                                }
+                                constexpr std::array<double, 9> offsetScales{16.0, 64.0, 256.0, 512.0, 1024.0,
+                                                                             2048.0, 4096.0, 8192.0, 16384.0};
+                                for (const double scale : offsetScales)
+                                {
+                                    const double offset = std::max(
+                                        scale * options.tolerance.distanceEpsilon,
+                                        256.0 * std::numeric_limits<double>::epsilon() * coordinateScale);
+                                    if (!std::isfinite(offset) || offset <= options.tolerance.distanceEpsilon)
+                                    {
+                                        continue;
+                                    }
+                                    const SCPoint3d outsidePoint = sample + supportNormal * offset;
+                                    const SCPoint3d insidePoint = sample - supportNormal * offset;
+                                    bool outsideIsResult = false;
+                                    bool insideIsResult = false;
+                                    if (!outsidePoint.IsValid() || !insidePoint.IsValid())
+                                    {
+                                        continue;
+                                    }
+                                    if (!evaluateMembership(outsidePoint, outsideIsResult))
+                                    {
+                                        const auto firstLocation =
+                                            LocatePointWithStatus(outsidePoint, first, options.tolerance);
+                                        const auto secondLocation =
+                                            LocatePointWithStatus(outsidePoint, second, options.tolerance);
+                                        witnessFailure = "outside witness unknown at " + std::to_string(sample.x) + "," +
+                                                         std::to_string(sample.y) + "," + std::to_string(sample.z) +
+                                                         " normal " + std::to_string(supportNormal.x) + "," +
+                                                         std::to_string(supportNormal.y) + "," +
+                                                         std::to_string(supportNormal.z) + " offset " +
+                                                         std::to_string(offset) + " (states " +
+                                                         std::to_string(static_cast<int>(firstLocation.state)) + "," +
+                                                         std::to_string(static_cast<int>(secondLocation.state)) + ")";
+                                        continue;
+                                    }
+                                    if (!evaluateMembership(insidePoint, insideIsResult))
+                                    {
+                                        witnessFailure = "inside witness unknown at " + std::to_string(sample.x) + "," +
+                                                         std::to_string(sample.y) + "," + std::to_string(sample.z);
+                                        continue;
+                                    }
+                                    if (outsideIsResult || !insideIsResult)
+                                    {
+                                        witnessFailure = outsideIsResult ? "outside boundary witness belongs to result"
+                                                                         : "inside boundary witness is outside result";
+                                        continue;
+                                    }
+                                    provenTriangle = true;
+                                    break;
+                                }
+                                if (provenTriangle)
+                                {
+                                    break;
+                                }
+                            }
+                            if (!provenTriangle)
+                            {
+                                const std::string failure = witnessFailure.empty()
+                                                                ? "boundary triangle membership witnesses could not be proven"
+                                                                : witnessFailure;
+                                return uncertain("triangle " + std::to_string(triangleIndex) + ": " + failure);
+                            }
+                        }
+                    }
+                }
+            }
+
+            std::string measurementFailure;
+            const auto computeVolumeAndArea = [&](const SCBrepBody& body,
+                                                  double& volume,
+                                                  double& area) {
+                volume = Geometry::Volume(body, options.tolerance);
+                area = 0.0;
+                if (!std::isfinite(volume) || volume <= 0.0)
+                {
+                    measurementFailure = "non-positive or non-finite body volume (" + std::to_string(volume) + ")";
+                    return false;
+                }
+                const auto loopArea = [&](const SCBrepLoop& loop,
+                                          const SCVector3d& unitNormal,
+                                          double& loopAreaValue) {
+                    SCVector3d twiceArea{};
+                    SCPoint3d reference{};
+                    bool hasReference = false;
+                    std::vector<SCPoint3d> points;
+                    points.reserve(loop.CoedgeCount());
+                    for (const SCBrepCoedge& coedge : loop.Coedges())
+                    {
+                        std::size_t startVertex = 0;
+                        std::size_t endVertex = 0;
+                        if (!Detail::TryGetCoedgeVertexIndices(body.Edges(), body.VertexCount(), coedge,
+                                                               startVertex, endVertex))
+                        {
+                            return false;
+                        }
+                        const SCPoint3d point = body.VertexAtRef(startVertex).Point();
+                        if (!hasReference)
+                        {
+                            reference = point;
+                            hasReference = true;
+                        }
+                        points.push_back(point);
+                    }
+                    if (points.size() < 3)
+                    {
+                        return false;
+                    }
+                    for (std::size_t index = 0; index < points.size(); ++index)
+                    {
+                        twiceArea = twiceArea +
+                                    Cross(points[index] - reference,
+                                          points[(index + 1) % points.size()] - reference);
+                    }
+                    loopAreaValue = 0.5 * std::abs(Dot(twiceArea, unitNormal));
+                    return std::isfinite(loopAreaValue) && loopAreaValue > 0.0;
+                };
+                for (const SCBrepShell& shell : body.Shells())
+                {
+                    for (const SCBrepFace& face : shell.Faces())
+                    {
+                        const auto* planeSurface = dynamic_cast<const SCPlaneSurface*>(face.SupportSurface());
+                        if (planeSurface == nullptr)
+                        {
+                            measurementFailure = "result face does not have a planar support";
+                            return false;
+                        }
+                        const SCVector3d unitNormal =
+                            planeSurface->SupportPlane().UnitNormal(options.tolerance.distanceEpsilon);
+                        if (!unitNormal.IsValid())
+                        {
+                            measurementFailure = "result face has an invalid support normal";
+                            return false;
+                        }
+                        double faceArea = 0.0;
+                        if (!loopArea(face.OuterLoopRef(), unitNormal, faceArea))
+                        {
+                            measurementFailure = "result face has an invalid outer boundary area";
+                            return false;
+                        }
+                        for (const SCBrepLoop& hole : face.HoleLoops())
+                        {
+                            double holeArea = 0.0;
+                            if (!loopArea(hole, unitNormal, holeArea))
+                            {
+                                measurementFailure = "result face has an invalid hole boundary area";
+                                return false;
+                            }
+                            faceArea -= holeArea;
+                        }
+                        if (!std::isfinite(faceArea) || faceArea <= 0.0)
+                        {
+                            measurementFailure = "result face has a non-positive filled area";
+                            return false;
+                        }
+                        area += faceArea;
+                    }
+                }
+                if (!std::isfinite(area) || area <= 0.0)
+                {
+                    measurementFailure = "non-positive or non-finite accumulated area";
+                    return false;
+                }
+                return true;
+            };
+
+            double resultVolume = 0.0;
+            double resultArea = 0.0;
+            for (const SCBrepBody& body : csg.bodies)
+            {
+                double bodyVolume = 0.0;
+                double bodyArea = 0.0;
+                if (!IsClosedManifold(body, options.tolerance))
+                {
+                    return uncertain("result shell topology");
+                }
+                if (!computeVolumeAndArea(body, bodyVolume, bodyArea))
+                {
+                    return uncertain(measurementFailure.c_str());
+                }
+                resultVolume += bodyVolume;
+                resultArea += bodyArea;
+            }
+            if (!std::isfinite(resultVolume) || !std::isfinite(resultArea))
+            {
+                return uncertain("non-finite accumulated result measure");
+            }
+
+            if (operation == Detail::PlanarBodyCsgOperation3d::Intersection)
+            {
+                const double firstVolume = Geometry::Volume(first, options.tolerance);
+                const double secondVolume = Geometry::Volume(second, options.tolerance);
+                const double comparisonScale = std::max({std::abs(firstVolume),
+                                                         std::abs(secondVolume),
+                                                         std::abs(resultVolume)});
+                const double roundoffBound = 128.0 * std::numeric_limits<double>::epsilon() * comparisonScale *
+                                             static_cast<double>(first.FaceCount() + second.FaceCount() +
+                                                                 csg.bodies.size());
+                const double geometricBound = options.tolerance.distanceEpsilon * resultArea;
+                const double allowedError = roundoffBound + geometricBound;
+                if (!std::isfinite(firstVolume) || !std::isfinite(secondVolume) ||
+                    !std::isfinite(allowedError) || firstVolume <= 0.0 || secondVolume <= 0.0 ||
+                    resultVolume > std::min(firstVolume, secondVolume) + allowedError)
+                {
+                    return uncertain("intersection exceeds an input volume");
+                }
+            }
+
+            if (operation != Detail::PlanarBodyCsgOperation3d::Intersection)
+            {
+                Detail::PlanarBodyCsgResult3d intersection;
+                bool emptyIntersectionProven = false;
+                SCBrepBody convexIntersectionBody;
+                const ConvexIntersectionAttempt convexIntersection =
+                    TryBuildConvexIntersection(first, second, options.tolerance, convexIntersectionBody);
+                if (convexIntersection == ConvexIntersectionAttempt::Success)
+                {
+                    intersection.bodies.push_back(std::move(convexIntersectionBody));
+                    intersection.success = true;
+                }
+                else if (convexIntersection == ConvexIntersectionAttempt::Empty)
+                {
+                    emptyIntersectionProven = true;
+                }
+                else
+                {
+                    intersection = Detail::RunPlanarBodyCsg3d(
+                        first, second, Detail::PlanarBodyCsgOperation3d::Intersection, options.tolerance);
+                }
+                if (!emptyIntersectionProven &&
+                    (!intersection.success || intersection.producedEmptyResult || intersection.bodies.empty()))
+                {
+                    emptyIntersectionProven =
+                        !intersection.success &&
+                        intersection.diagnostic == "splitter returned an unproven empty boundary" &&
+                        ProvesNoPositiveIntersection(first, second, options.tolerance);
+                    if (!emptyIntersectionProven)
+                    {
+                        return uncertain("independent intersection volume unavailable");
+                    }
+                }
+                double intersectionVolume = 0.0;
+                double intersectionArea = 0.0;
+                if (!emptyIntersectionProven)
+                {
+                    for (const SCBrepBody& body : intersection.bodies)
+                    {
+                        double bodyVolume = 0.0;
+                        double bodyArea = 0.0;
+                        if (!IsClosedManifold(body, options.tolerance))
+                        {
+                            return uncertain("intersection shell topology");
+                        }
+                        if (!computeVolumeAndArea(body, bodyVolume, bodyArea))
+                        {
+                            return uncertain("intersection volume or face area");
+                        }
+                        intersectionVolume += bodyVolume;
+                        intersectionArea += bodyArea;
+                    }
+                }
+                const double firstVolume = Geometry::Volume(first, options.tolerance);
+                const double secondVolume = Geometry::Volume(second, options.tolerance);
+                const double expectedVolume = operation == Detail::PlanarBodyCsgOperation3d::Union
+                                                  ? firstVolume + secondVolume - intersectionVolume
+                                                  : firstVolume - intersectionVolume;
+                const double comparisonScale = std::max({std::abs(firstVolume),
+                                                         std::abs(secondVolume),
+                                                         std::abs(intersectionVolume),
+                                                         std::abs(resultVolume)});
+                const double roundoffBound = 128.0 * std::numeric_limits<double>::epsilon() * comparisonScale *
+                                             static_cast<double>(first.FaceCount() + second.FaceCount() +
+                                                                 csg.bodies.size() + intersection.bodies.size());
+                const double geometricBound = options.tolerance.distanceEpsilon *
+                                              (resultArea + intersectionArea);
+                const double allowedError = roundoffBound + geometricBound;
+                if (!std::isfinite(firstVolume) || !std::isfinite(secondVolume) ||
+                    !std::isfinite(expectedVolume) || !std::isfinite(allowedError) || expectedVolume <= 0.0 ||
+                    std::abs(resultVolume - expectedVolume) > allowedError)
+                {
+                    return uncertain("volume conservation mismatch");
+                }
+            }
+            if (csg.bodies.size() == 1)
+            {
+                return MakeSingleBodyResult(csg.bodies.front(), "Validated planar polyhedral CSG result.");
+            }
+            return MakeMultiBodyResult(csg.bodies, "Validated planar polyhedral CSG result components.");
         }
 
         [[nodiscard]] bool HasFaces(const SCBrepBody& body)
@@ -1173,7 +2810,7 @@ namespace Geometry
                                        SCPoint3d{std::max(first.MaxPoint().x, second.MaxPoint().x),
                                                std::max(first.MaxPoint().y, second.MaxPoint().y),
                                                std::max(first.MaxPoint().z, second.MaxPoint().z)});
-            if (!HasPositiveBoxVolume(united, epsilon))
+            if (!HasPositiveBoxVolume(united, epsilon) || BoundsDisjoint(first, second, 0.0))
             {
                 return false;
             }
@@ -1265,6 +2902,10 @@ namespace Geometry
                                                          const double epsilon,
                                                          SCBrepBody& result)
         {
+            if (BoundsDisjoint(first, second, 0.0))
+            {
+                return false;
+            }
             const std::vector<double> x = CollectBoxCoordinates(first, second, 0, epsilon);
             const std::vector<double> y = CollectBoxCoordinates(first, second, 1, epsilon);
             const std::vector<double> z = CollectBoxCoordinates(first, second, 2, epsilon);
@@ -1514,6 +3155,30 @@ namespace Geometry
                    container.MaxPoint().z >= containee.MaxPoint().z - epsilon;
         }
 
+        [[nodiscard]] bool ProvesBodyStrictlyInsideBody(const SCBrepBody& inner,
+                                                            const SCBrepBody& outer,
+                                                            const SCGeometryTolerance3d& tolerance)
+        {
+            if (!BoxContains(outer.Bounds(), inner.Bounds(), 0.0) ||
+                !ProvesBodyBoundariesDisjoint(inner, outer, tolerance))
+            {
+                return false;
+            }
+            const PolyhedronMeshConversion3d innerMesh = ConvertToTriangleMesh(inner, tolerance);
+            if (!innerMesh.success || !innerMesh.mesh.IsValid(tolerance.distanceEpsilon))
+            {
+                return false;
+            }
+            SCPoint3d interiorWitness{};
+            if (!TryFindInteriorWitness(inner, innerMesh.mesh, tolerance, interiorWitness))
+            {
+                return false;
+            }
+            const SCPointContainment3dWithStatus location = LocatePointWithStatus(interiorWitness, outer, tolerance);
+            return location.state == SCGeometryOperationState::HasResult && location.payloadValid &&
+                   location.payload == SCPointContainment3d::Inside;
+        }
+
         [[nodiscard]] bool TryDetectNonVolumeTouchingIntersectionEmpty(const SCBox3d& first,
                                                                        const SCBox3d& second,
                                                                        double epsilon)
@@ -1533,13 +3198,13 @@ namespace Geometry
                 const double secondMax = BoxMaxAt(second, axis);
                 const double overlapMin = std::max(firstMin, secondMin);
                 const double overlapMax = std::min(firstMax, secondMax);
-                if (overlapMax > overlapMin + epsilon)
+                if (overlapMax > overlapMin)
                 {
                     ++positiveOverlapAxes;
                     continue;
                 }
 
-                if (NearlyEqual(firstMax, secondMin, epsilon) || NearlyEqual(secondMax, firstMin, epsilon))
+                if (firstMax == secondMin || secondMax == firstMin)
                 {
                     ++touchingAxes;
                     continue;
@@ -1572,6 +3237,30 @@ namespace Geometry
             if (BodiesAreGeometricallyEquivalent(first, second, epsilon, ResolveAngularTolerance(options)))
             {
                 return MakeSingleBodyResult(first, "Deterministic identical-body intersection subset.");
+            }
+            if (BoundsDisjoint(first.Bounds(), second.Bounds(), 0.0))
+            {
+                return MakeEmptyResult("Exact bounds separation proved the regularized intersection empty.");
+            }
+            BooleanSolid3d firstConvexSolid;
+            if (TryBuildBooleanSolid(first, options.tolerance, firstConvexSolid) &&
+                ProvesBodyInsideConvexSolid(second, firstConvexSolid, options.tolerance))
+            {
+                return MakeSingleBodyResult(second, "Convex half-space proof established body containment for intersection.");
+            }
+            BooleanSolid3d secondConvexSolid;
+            if (TryBuildBooleanSolid(second, options.tolerance, secondConvexSolid) &&
+                ProvesBodyInsideConvexSolid(first, secondConvexSolid, options.tolerance))
+            {
+                return MakeSingleBodyResult(first, "Convex half-space proof established body containment for intersection.");
+            }
+            if (ProvesBodyStrictlyInsideBody(second, first, options.tolerance))
+            {
+                return MakeSingleBodyResult(second, "Separated boundaries and an interior witness proved body containment for intersection.");
+            }
+            if (ProvesBodyStrictlyInsideBody(first, second, options.tolerance))
+            {
+                return MakeSingleBodyResult(first, "Separated boundaries and an interior witness proved body containment for intersection.");
             }
             if (BoundsDisjoint(first.Bounds(), second.Bounds(), epsilon))
             {
@@ -1619,13 +3308,23 @@ namespace Geometry
             }
 
             SCBrepBody convexIntersection;
-            if (TryBuildConvexIntersection(first, second, epsilon, ResolveAngularTolerance(options), convexIntersection))
+            const ConvexIntersectionAttempt convexAttempt =
+                TryBuildConvexIntersection(first, second, options.tolerance, convexIntersection);
+            if (convexAttempt == ConvexIntersectionAttempt::Empty)
+            {
+                return MakeEmptyResult("Separating axis proved the regularized convex intersection empty.");
+            }
+            if (convexAttempt == ConvexIntersectionAttempt::Success)
             {
                 return MakeSingleBodyResult(
                     std::move(convexIntersection), "Deterministic positive-volume convex polyhedral intersection subset.");
             }
+            if (convexAttempt == ConvexIntersectionAttempt::NumericalUncertainty)
+            {
+                return MakeNumericalUncertaintyResult();
+            }
 
-            return MakeUnsupportedResult();
+            return RunGeneralPlanarCsg(first, second, options, Detail::PlanarBodyCsgOperation3d::Intersection);
         }
 
         [[nodiscard]] BodyBooleanResult3d UnionClosedSubset(const SCBrepBody& first,
@@ -1636,6 +3335,30 @@ namespace Geometry
             if (BodiesAreGeometricallyEquivalent(first, second, epsilon, ResolveAngularTolerance(options)))
             {
                 return MakeSingleBodyResult(first, "Deterministic identical-body union subset.");
+            }
+            if (BoundsDisjoint(first.Bounds(), second.Bounds(), 0.0))
+            {
+                return MakeMultiBodyResult({first, second}, "Exact bounds separation proved the union components disjoint.");
+            }
+            BooleanSolid3d firstConvexSolid;
+            if (TryBuildBooleanSolid(first, options.tolerance, firstConvexSolid) &&
+                ProvesBodyInsideConvexSolid(second, firstConvexSolid, options.tolerance))
+            {
+                return MakeSingleBodyResult(first, "Convex half-space proof established body containment for union.");
+            }
+            BooleanSolid3d secondConvexSolid;
+            if (TryBuildBooleanSolid(second, options.tolerance, secondConvexSolid) &&
+                ProvesBodyInsideConvexSolid(first, secondConvexSolid, options.tolerance))
+            {
+                return MakeSingleBodyResult(second, "Convex half-space proof established body containment for union.");
+            }
+            if (ProvesBodyStrictlyInsideBody(second, first, options.tolerance))
+            {
+                return MakeSingleBodyResult(first, "Separated boundaries and an interior witness proved body containment for union.");
+            }
+            if (ProvesBodyStrictlyInsideBody(first, second, options.tolerance))
+            {
+                return MakeSingleBodyResult(second, "Separated boundaries and an interior witness proved body containment for union.");
             }
             if (BoundsDisjoint(first.Bounds(), second.Bounds(), epsilon))
             {
@@ -1691,7 +3414,18 @@ namespace Geometry
                                            "multi-body union subset.");
             }
 
-            return MakeUnsupportedResult();
+            BooleanSolid3d firstSolid;
+            BooleanSolid3d secondSolid;
+            if (TryBuildBooleanSolid(first, options.tolerance, firstSolid) &&
+                TryBuildBooleanSolid(second, options.tolerance, secondSolid) &&
+                HasNoPositiveConvexIntersection(first, second, firstSolid, secondSolid, options.tolerance) &&
+                !HasPositiveAreaFaceContact(first, second, options.tolerance))
+            {
+                return MakeMultiBodyResult({first, second},
+                                           "Separating axes proved convex edge/vertex contact; kept bodies separate.");
+            }
+
+            return RunGeneralPlanarCsg(first, second, options, Detail::PlanarBodyCsgOperation3d::Union);
         }
 
         [[nodiscard]] BodyBooleanResult3d DifferenceClosedSubset(const SCBrepBody& first,
@@ -1703,7 +3437,21 @@ namespace Geometry
             {
                 return MakeEmptyResult("Deterministic identical-body difference empty subset.");
             }
+            if (BoundsDisjoint(first.Bounds(), second.Bounds(), 0.0))
+            {
+                return MakeSingleBodyResult(first, "Exact bounds separation proved the difference equals the left body.");
+            }
+            BooleanSolid3d secondConvexSolid;
+            if (TryBuildBooleanSolid(second, options.tolerance, secondConvexSolid) &&
+                ProvesBodyInsideConvexSolid(first, secondConvexSolid, options.tolerance))
+            {
+                return MakeEmptyResult("Convex half-space proof established that the right body covers the left body.");
+            }
 
+            if (ProvesBodyStrictlyInsideBody(first, second, options.tolerance))
+            {
+                return MakeEmptyResult("Separated boundaries and an interior witness proved the right body covers the left body.");
+            }
             if (BoundsDisjoint(first.Bounds(), second.Bounds(), epsilon))
             {
                 return MakeSingleBodyResult(first, "Deterministic disjoint-body difference subset.");
@@ -1748,7 +3496,17 @@ namespace Geometry
                                             "subset.");
             }
 
-            return MakeUnsupportedResult();
+            BooleanSolid3d firstSolid;
+            BooleanSolid3d secondSolid;
+            if (TryBuildBooleanSolid(first, options.tolerance, firstSolid) &&
+                TryBuildBooleanSolid(second, options.tolerance, secondSolid) &&
+                HasNoPositiveConvexIntersection(first, second, firstSolid, secondSolid, options.tolerance))
+            {
+                return MakeSingleBodyResult(first,
+                                            "Separating axes proved convex contact has no positive-volume difference.");
+            }
+
+            return RunGeneralPlanarCsg(first, second, options, Detail::PlanarBodyCsgOperation3d::Difference);
         }
 
         [[nodiscard]] BodyBooleanResult3d MakeResultForBrepBodies(const SCBrepBody& first,
@@ -1759,10 +3517,12 @@ namespace Geometry
             const double epsilon = ResolveTolerance(options);
             if (!options.tolerance.IsValid() || !HasFaces(first) || !HasFaces(second) ||
                 !first.IsValid(options.tolerance) || !second.IsValid(options.tolerance) ||
-                !HasConsistentEdgeEndpoints(first, epsilon) ||
-                !HasConsistentEdgeEndpoints(second, epsilon) ||
-                !HasPlanarFaceBoundariesConsistentWithSupport(first, epsilon) ||
-                !HasPlanarFaceBoundariesConsistentWithSupport(second, epsilon))
+                !HasConsistentEdgeEndpoints(first, options.tolerance) ||
+                !HasConsistentEdgeEndpoints(second, options.tolerance) ||
+                !HasPlanarFaceBoundariesConsistentWithSupport(first, options.tolerance) ||
+                !HasPlanarFaceBoundariesConsistentWithSupport(second, options.tolerance) ||
+                !HasValidPlanarFaceRegions(first, options.tolerance) ||
+                !HasValidPlanarFaceRegions(second, options.tolerance))
             {
                 return MakeInvalidInputResult();
             }
@@ -1770,7 +3530,7 @@ namespace Geometry
             {
                 return MakeUnsupportedResult();
             }
-            if (!IsClosedManifoldSingleShell(first, epsilon) || !IsClosedManifoldSingleShell(second, epsilon))
+            if (!IsClosedManifold(first, options.tolerance) || !IsClosedManifold(second, options.tolerance))
             {
                 return MakeInvalidInputResult();
             }
@@ -1821,48 +3581,49 @@ namespace Geometry
         BodyBooleanCapabilities3d capabilities;
         capabilities.coplanarSupportPlaneOperations = true;
         capabilities.nonPlanarSupportSurfaces = false;
-        capabilities.nonConvexBodies = false;
+        capabilities.nonConvexBodies = true;
         capabilities.multiShellBodies = false;
         capabilities.curvedBoundaries = false;
-        capabilities.generalUnion = false;
-        capabilities.generalDifference = false;
+        capabilities.generalUnion = true;
+        capabilities.generalDifference = true;
+        capabilities.generalIntersection = true;
         capabilities.generalBrepCsg = false;
         return capabilities;
     }
 
     BodyBooleanResult3d IntersectBodies(const SCBrepBody& first, const SCBrepBody& second, BodyBooleanOptions3d options)
     {
-        return MakeResultForBrepBodies(first, second, options, 'i');
+        return ValidateBooleanResult(MakeResultForBrepBodies(first, second, options, 'i'), options.tolerance);
     }
 
     BodyBooleanResult3d UnionBodies(const SCBrepBody& first, const SCBrepBody& second, BodyBooleanOptions3d options)
     {
-        return MakeResultForBrepBodies(first, second, options, 'u');
+        return ValidateBooleanResult(MakeResultForBrepBodies(first, second, options, 'u'), options.tolerance);
     }
 
     BodyBooleanResult3d DifferenceBodies(const SCBrepBody& first, const SCBrepBody& second, BodyBooleanOptions3d options)
     {
-        return MakeResultForBrepBodies(first, second, options, 'd');
+        return ValidateBooleanResult(MakeResultForBrepBodies(first, second, options, 'd'), options.tolerance);
     }
 
     BodyBooleanResult3d IntersectBodies(const PolyhedronBody& first,
                                         const PolyhedronBody& second,
                                         BodyBooleanOptions3d options)
     {
-        return MakeResultForPolyhedronBodies(first, second, options, 'i');
+        return ValidateBooleanResult(MakeResultForPolyhedronBodies(first, second, options, 'i'), options.tolerance);
     }
 
     BodyBooleanResult3d UnionBodies(const PolyhedronBody& first,
                                     const PolyhedronBody& second,
                                     BodyBooleanOptions3d options)
     {
-        return MakeResultForPolyhedronBodies(first, second, options, 'u');
+        return ValidateBooleanResult(MakeResultForPolyhedronBodies(first, second, options, 'u'), options.tolerance);
     }
 
     BodyBooleanResult3d DifferenceBodies(const PolyhedronBody& first,
                                          const PolyhedronBody& second,
                                          BodyBooleanOptions3d options)
     {
-        return MakeResultForPolyhedronBodies(first, second, options, 'd');
+        return ValidateBooleanResult(MakeResultForPolyhedronBodies(first, second, options, 'd'), options.tolerance);
     }
 }  // namespace Geometry

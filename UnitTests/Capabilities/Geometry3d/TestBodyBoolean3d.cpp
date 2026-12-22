@@ -1,3 +1,5 @@
+#include <limits>
+
 #include "Support/BodyBooleanFixtures3d.h"
 
 TEST(BodyBoolean3dCapabilityTest, PublicCapabilitiesDescribeTheSupportedSubsets)
@@ -11,12 +13,17 @@ TEST(BodyBoolean3dCapabilityTest, PublicCapabilitiesDescribeTheSupportedSubsets)
     EXPECT_TRUE(capabilities.axisAlignedBoxDifferenceWhenSingleBoxOrEmpty);
     EXPECT_TRUE(capabilities.coplanarSupportPlaneOperations);
     EXPECT_FALSE(capabilities.nonPlanarSupportSurfaces);
-    EXPECT_FALSE(capabilities.nonConvexBodies);
+    EXPECT_TRUE(capabilities.nonConvexBodies);
     EXPECT_FALSE(capabilities.multiShellBodies);
     EXPECT_FALSE(capabilities.curvedBoundaries);
-    EXPECT_FALSE(capabilities.generalUnion);
-    EXPECT_FALSE(capabilities.generalDifference);
+    EXPECT_TRUE(capabilities.generalUnion);
+    EXPECT_TRUE(capabilities.generalIntersection);
+    EXPECT_TRUE(capabilities.generalDifference);
     EXPECT_FALSE(capabilities.generalBrepCsg);
+    EXPECT_EQ(static_cast<int>(Geometry::BodyBooleanIssue3d::None), 0);
+    EXPECT_EQ(static_cast<int>(Geometry::BodyBooleanIssue3d::InvalidInput), 1);
+    EXPECT_EQ(static_cast<int>(Geometry::BodyBooleanIssue3d::UnsupportedOperation), 2);
+    EXPECT_EQ(static_cast<int>(Geometry::BodyBooleanIssue3d::NumericalUncertainty), 3);
 }
 
 TEST(BodyBoolean3dCapabilityTest, InvalidInputContractIsStableForEmptyBodies)
@@ -52,6 +59,17 @@ TEST(BodyBoolean3dCapabilityTest, OpenBrepInputReturnsInvalidInputInsteadOfForci
     ExpectInvalidInput(DifferenceBodies(openBody, converted.body));
 }
 
+TEST(BodyBoolean3dCapabilityTest, TinyPositiveConvexOverlapIsNotProvenEmpty)
+{
+    const double overlap = 8.0 * std::numeric_limits<double>::epsilon();
+    const PolyhedronBody first = Geometry::Test::BuildUnitCubeBody();
+    const PolyhedronBody second = BuildAxisAlignedBoxBody(1.0 - overlap, 0.0, 0.0, 2.0 - overlap, 1.0, 1.0);
+
+    const auto intersection = IntersectBodies(first, second);
+
+    EXPECT_FALSE(intersection.producedEmptyResult);
+}
+
 TEST(BodyBoolean3dCapabilityTest, NonManifoldBrepInputReturnsInvalidInputEvenWhenClosedFlagIsSet)
 {
     const auto converted = ConvertToBrepBody(Geometry::Test::BuildUnitCubeBody());
@@ -67,6 +85,20 @@ TEST(BodyBoolean3dCapabilityTest, NonManifoldBrepInputReturnsInvalidInputEvenWhe
     ExpectInvalidInput(IntersectBodies(nonManifold, converted.body));
     ExpectInvalidInput(UnionBodies(nonManifold, converted.body));
     ExpectInvalidInput(DifferenceBodies(nonManifold, converted.body));
+}
+
+TEST(BodyBoolean3dCapabilityTest, UnreferencedBrepEdgeReturnsInvalidInput)
+{
+    const auto converted = ConvertToBrepBody(Geometry::Test::BuildUnitCubeBody());
+    ASSERT_TRUE(converted.success);
+    std::vector<Geometry::SCBrepEdge> edges = converted.body.Edges();
+    edges.push_back(edges.front());
+    const Geometry::SCBrepBody body(converted.body.Vertices(), std::move(edges), converted.body.Shells());
+
+    ASSERT_TRUE(body.IsValid());
+    ExpectInvalidInput(IntersectBodies(body, converted.body));
+    ExpectInvalidInput(UnionBodies(body, converted.body));
+    ExpectInvalidInput(DifferenceBodies(body, converted.body));
 }
 
 TEST(BodyBoolean3dCapabilityTest, ValidMultiShellBrepReturnsUnsupportedOperation)
@@ -200,6 +232,105 @@ TEST(BodyBoolean3dCapabilityTest, ExplicitZeroDistanceToleranceRemainsStrictAndV
     ExpectInvalidInput(IntersectBodies(nearlyConsistentBody, converted.body, strictOptions));
 }
 
+TEST(BodyBoolean3dCapabilityTest, ExplicitZeroDistanceToleranceAcceptsValidPlanarRegions)
+{
+    const auto converted = ConvertToBrepBody(Geometry::Test::BuildUnitCubeBody());
+    ASSERT_TRUE(converted.success);
+    BodyBooleanOptions3d strictOptions;
+    strictOptions.tolerance.distanceEpsilon = 0.0;
+
+    const auto intersection = IntersectBodies(converted.body, converted.body, strictOptions);
+
+    ASSERT_EQ(intersection.issue, BodyBooleanIssue3d::None) << intersection.message;
+    ASSERT_TRUE(intersection.IsSuccess());
+    EXPECT_FALSE(intersection.producedEmptyResult);
+}
+
+TEST(BodyBoolean3dCapabilityTest, ZeroDistanceToleranceStillRejectsSelfIntersectingPlanarFace)
+{
+    const std::vector<SCPoint3d> ring{{0.0, 0.0, 0.0}, {2.0, 2.0, 0.0}, {0.0, 2.0, 0.0},
+                                      {2.0, 0.0, 0.0}, {3.0, 1.0, 0.0}};
+    std::vector<Geometry::SCBrepVertex> vertices;
+    vertices.reserve(2U * ring.size());
+    for (const SCPoint3d& point : ring)
+    {
+        vertices.emplace_back(point);
+    }
+    for (const SCPoint3d& point : ring)
+    {
+        vertices.emplace_back(SCPoint3d{point.x, point.y, 1.0});
+    }
+
+    std::vector<Geometry::SCBrepEdge> edges;
+    edges.reserve(3U * ring.size());
+    const auto addLineEdge = [&](std::size_t start, std::size_t end) {
+        const SCPoint3d& startPoint = vertices[start].Point();
+        const SCPoint3d& endPoint = vertices[end].Point();
+        edges.emplace_back(
+            std::make_shared<Geometry::SCLineCurve3d>(Geometry::SCLineCurve3d::FromLine(
+                Geometry::SCLine3d::FromOriginAndDirection(startPoint, endPoint - startPoint),
+                Geometry::SCIntervald{0.0, 1.0})),
+            start, end);
+    };
+    for (std::size_t index = 0; index < ring.size(); ++index)
+    {
+        addLineEdge(index, (index + 1U) % ring.size());
+    }
+    for (std::size_t index = 0; index < ring.size(); ++index)
+    {
+        addLineEdge(index + ring.size(), (index + 1U) % ring.size() + ring.size());
+    }
+    for (std::size_t index = 0; index < ring.size(); ++index)
+    {
+        addLineEdge(index, index + ring.size());
+    }
+
+    std::vector<Geometry::SCBrepCoedge> bottomCoedges;
+    std::vector<Geometry::SCBrepCoedge> topCoedges;
+    bottomCoedges.reserve(ring.size());
+    topCoedges.reserve(ring.size());
+    for (std::size_t index = ring.size(); index-- > 0U;)
+    {
+        bottomCoedges.emplace_back(index, true);
+    }
+    for (std::size_t index = 0; index < ring.size(); ++index)
+    {
+        topCoedges.emplace_back(ring.size() + index, false);
+    }
+
+    std::vector<Geometry::SCBrepFace> faces;
+    faces.reserve(ring.size() + 2U);
+    faces.emplace_back(std::make_shared<Geometry::SCPlaneSurface>(Geometry::SCPlaneSurface::FromPlane(
+                               Geometry::SCPlane::FromPointAndNormal(ring.front(), SCVector3d{0.0, 0.0, -1.0}))),
+                       Geometry::SCBrepLoop(std::move(bottomCoedges)));
+    faces.emplace_back(std::make_shared<Geometry::SCPlaneSurface>(Geometry::SCPlaneSurface::FromPlane(
+                               Geometry::SCPlane::FromPointAndNormal(SCPoint3d{ring.front().x, ring.front().y, 1.0},
+                                                                     SCVector3d{0.0, 0.0, 1.0}))),
+                       Geometry::SCBrepLoop(std::move(topCoedges)));
+    for (std::size_t index = 0; index < ring.size(); ++index)
+    {
+        const std::size_t next = (index + 1U) % ring.size();
+        const SCVector3d sideNormal = Geometry::Cross(ring[next] - ring[index], SCVector3d{0.0, 0.0, 1.0});
+        faces.emplace_back(
+            std::make_shared<Geometry::SCPlaneSurface>(Geometry::SCPlaneSurface::FromPlane(
+                Geometry::SCPlane::FromPointAndNormal(ring[index], sideNormal))),
+            Geometry::SCBrepLoop({Geometry::SCBrepCoedge(index),
+                                  Geometry::SCBrepCoedge(2U * ring.size() + next),
+                                  Geometry::SCBrepCoedge(ring.size() + index, true),
+                                  Geometry::SCBrepCoedge(2U * ring.size() + index, true)}));
+    }
+
+    const Geometry::SCBrepBody selfIntersectingBody(
+        std::move(vertices), std::move(edges), {Geometry::SCBrepShell(std::move(faces), true)});
+    ASSERT_TRUE(selfIntersectingBody.IsValid());
+    const auto validBody = ConvertToBrepBody(Geometry::Test::BuildUnitCubeBody());
+    ASSERT_TRUE(validBody.success);
+    BodyBooleanOptions3d strictOptions;
+    strictOptions.tolerance.distanceEpsilon = 0.0;
+
+    ExpectInvalidInput(IntersectBodies(selfIntersectingBody, validBody.body, strictOptions));
+}
+
 TEST(BodyBoolean3dCapabilityTest, PlaneSupportMismatchReturnsInvalidInput)
 {
     const auto converted = ConvertToBrepBody(Geometry::Test::BuildUnitCubeBody());
@@ -264,7 +395,11 @@ TEST(BodyBoolean3dCapabilityTest, AngularToleranceControlsNearCoplanarSupportCla
     strictAngleOptions.tolerance.angleEpsilon = 0.0;
     const auto strictAngleResult = IntersectBodies(first, second, strictAngleOptions);
 
-    ExpectUnsupportedOperation(defaultAngleResult);
+    EXPECT_EQ(defaultAngleResult.issue, BodyBooleanIssue3d::NumericalUncertainty);
+    EXPECT_FALSE(defaultAngleResult.IsSuccess());
+    EXPECT_EQ(defaultAngleResult.body.FaceCount(), 0U);
+    EXPECT_TRUE(defaultAngleResult.bodies.empty());
+    EXPECT_FALSE(defaultAngleResult.producedEmptyResult);
     EXPECT_EQ(strictAngleResult.issue, BodyBooleanIssue3d::None);
     EXPECT_TRUE(strictAngleResult.IsSuccess());
 }

@@ -14,7 +14,8 @@ namespace Geometry
     {
         None,
         InvalidInput,
-        UnsupportedOperation
+        UnsupportedOperation,
+        NumericalUncertainty
     };
 
     // These are supported input configurations, not a promise of general B-rep CSG.
@@ -34,6 +35,7 @@ namespace Geometry
         bool curvedBoundaries{false};
         bool generalUnion{false};
         bool generalDifference{false};
+        bool generalIntersection{false};
     };
 
     [[nodiscard]] GEOMETRY_API BodyBooleanCapabilities3d GetBodyBooleanCapabilities3d();
@@ -42,6 +44,7 @@ namespace Geometry
     {
         SCGeometryTolerance3d tolerance{};
         bool operateOnShells{false};
+        [[deprecated("This option has no effect and is retained for source compatibility.")]]
         bool preserveInputOrientation{true};
     };
 

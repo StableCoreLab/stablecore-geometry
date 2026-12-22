@@ -11,6 +11,7 @@
 #include "Core/Measure.h"
 #include "Geometry.h"
 #include "Support/Fixtures3d.h"
+#include "Support/BodyBooleanFixtures3d.h"
 
 namespace
 {
@@ -36,6 +37,107 @@ namespace
             ASSERT_TRUE(result.payloadValid);
             EXPECT_EQ(result.payload,item.second);
             EXPECT_EQ(result.evidence.negativeCompleteness,SCGeometryEvidenceState::Verified);
+        }
+    }
+
+    TEST(GeometryEvidence3dTest, HoledBrepClassifiesPointsAcrossThroughHoleWall)
+    {
+        using namespace Geometry;
+        const PolyhedronBody outer = BuildAxisAlignedBoxBody(0.0, 0.0, 0.0, 3.0, 3.0, 3.0);
+        const PolyhedronBody tool = BuildAxisAlignedBoxBody(1.0, 1.0, -1.0, 2.0, 2.0, 4.0);
+        const auto holed = DifferenceBodies(outer, tool);
+        ASSERT_EQ(holed.issue, BodyBooleanIssue3d::None) << holed.message;
+        ASSERT_TRUE(holed.body.IsValid());
+
+        const auto materialSide = LocatePointWithStatus({2.00001, 1.4, 0.2}, holed.body);
+        ASSERT_EQ(materialSide.state, SCGeometryOperationState::HasResult);
+        ASSERT_TRUE(materialSide.payloadValid);
+        EXPECT_EQ(materialSide.payload, SCPointContainment3d::Inside);
+
+        const auto holeSide = LocatePointWithStatus({1.99999, 1.4, 0.2}, holed.body);
+        ASSERT_EQ(holeSide.state, SCGeometryOperationState::HasResult);
+        ASSERT_TRUE(holeSide.payloadValid);
+        EXPECT_EQ(holeSide.payload, SCPointContainment3d::Outside);
+
+        const auto diagonalHoleSide = LocatePointWithStatus({1.999984, 1.353333, 0.371391}, holed.body);
+        ASSERT_EQ(diagonalHoleSide.state, SCGeometryOperationState::HasResult);
+        ASSERT_TRUE(diagonalHoleSide.payloadValid);
+        EXPECT_EQ(diagonalHoleSide.payload, SCPointContainment3d::Outside);
+    }
+
+    TEST(GeometryEvidence3dTest, ClosedBodyClassificationRejectsTrimTopologyMismatch)
+    {
+        using namespace Geometry;
+        const auto converted = ConvertToBrepBody(Geometry::Test::BuildUnitCubeBody());
+        ASSERT_TRUE(converted.success);
+
+        std::vector<SCBrepFace> faces;
+        faces.reserve(converted.body.ShellAtRef(0).FaceCount());
+        for (std::size_t faceIndex = 0; faceIndex < converted.body.ShellAtRef(0).FaceCount(); ++faceIndex)
+        {
+            const SCBrepFace& source = converted.body.ShellAtRef(0).FaceAtRef(faceIndex);
+            std::shared_ptr<ISCSurface> support(source.SupportSurface()->Clone().release());
+            SCCurveOnSurface outerTrim(support, source.OuterTrim().UvGeometry());
+            if (faceIndex == 0U)
+            {
+                std::vector<SCPoint2d> shiftedPoints;
+                shiftedPoints.reserve(source.OuterTrim().PointCount());
+                for (std::size_t pointIndex = 0; pointIndex < source.OuterTrim().PointCount(); ++pointIndex)
+                {
+                    const SCPoint2d point = source.OuterTrim().UvPointAt(pointIndex);
+                    shiftedPoints.push_back({point.x + 0.25, point.y});
+                }
+                outerTrim = SCCurveOnSurface(support, SCPolyline2d(std::move(shiftedPoints), SCPolylineClosure::Closed));
+            }
+            faces.emplace_back(std::move(support), source.OuterLoopRef(), source.HoleLoops(), std::move(outerTrim),
+                               source.HoleTrims());
+        }
+        const SCBrepBody mismatched(converted.body.Vertices(), converted.body.Edges(),
+                                    {SCBrepShell(std::move(faces), true)});
+        ASSERT_TRUE(mismatched.IsValid());
+
+        const auto classification = LocatePointWithStatus({0.5, 0.5, 0.5}, mismatched);
+        EXPECT_EQ(classification.state, SCGeometryOperationState::Unknown);
+        EXPECT_FALSE(classification.payloadValid);
+        EXPECT_TRUE(HasGeometryFailureReason(classification.evidence.reasons, SCGeometryFailureReason::TopologyInvalid));
+    }
+
+    TEST(GeometryEvidence3dTest, ClosedBodyClassificationRequiresConsistentProbeRayEvidence)
+    {
+        using namespace Geometry;
+        const auto polyhedron = Geometry::Test::BuildUnitCubeBody();
+        const auto brep = ConvertToBrepBody(polyhedron);
+        ASSERT_TRUE(brep.success);
+        const std::array<SCVector3d, 3> directions{{
+            {1.0, 0.3713906763541037, 0.52999894000318},
+            {1.0, -0.6180339887498948, 0.22360679774997896},
+            {1.0, 0.147197134577, -0.7310585786300049},
+        }};
+
+        for (const SCVector3d& direction : directions)
+        {
+            const SCPoint3d insideVertex{direction.x > 0.0 ? 1.0 : 0.0,
+                                         direction.y > 0.0 ? 1.0 : 0.0,
+                                         direction.z > 0.0 ? 1.0 : 0.0};
+            const SCPoint3d outsideVertex{direction.x > 0.0 ? 0.0 : 1.0,
+                                          direction.y > 0.0 ? 0.0 : 1.0,
+                                          direction.z > 0.0 ? 0.0 : 1.0};
+            const SCPoint3d insidePoint = insideVertex - direction * 0.5;
+            const SCPoint3d outsidePoint = outsideVertex - direction * 0.5;
+
+            for (const SCPointContainment3d expected : {SCPointContainment3d::Inside,
+                                                        SCPointContainment3d::Outside})
+            {
+                const SCPoint3d point = expected == SCPointContainment3d::Inside ? insidePoint : outsidePoint;
+                const auto polyhedronResult = LocatePointWithStatus(point, polyhedron);
+                const auto brepResult = LocatePointWithStatus(point, brep.body);
+                ASSERT_EQ(polyhedronResult.state, SCGeometryOperationState::HasResult);
+                ASSERT_EQ(brepResult.state, SCGeometryOperationState::HasResult);
+                ASSERT_TRUE(polyhedronResult.payloadValid);
+                ASSERT_TRUE(brepResult.payloadValid);
+                EXPECT_EQ(polyhedronResult.payload, expected);
+                EXPECT_EQ(brepResult.payload, expected);
+            }
         }
     }
 
