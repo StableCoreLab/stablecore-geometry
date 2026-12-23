@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <numeric>
 
 #include "Support/BodyBooleanFixtures3d.h"
@@ -684,6 +685,79 @@ TEST(BodyBoolean3dCapabilityTest, FaceTouchingLShapeBrepUnionPreservesTopologyAn
     ASSERT_EQ(result.body.ShellCount(), 1U);
     EXPECT_TRUE(result.body.ShellAt(0).IsClosed());
     EXPECT_NEAR(Geometry::Volume(result.body), 3.0, 1e-9);
+}
+
+TEST(BodyBoolean3dCapabilityTest, RaftSectionStepSlopeAttachmentUnionAcceptsTouchingBodies)
+{
+    constexpr double kBoundaryX = 6000.0;
+    constexpr double kEdgeStartY = 27000.0;
+    constexpr double kEdgeEndY = 18000.0;
+    constexpr double kTopZ = -2200.0;
+    const auto base = ConvertToBrepBody(
+        BuildAxisAlignedBoxBody(kBoundaryX, kEdgeEndY, -3000.0, 13700.9419152276, kEdgeStartY, kTopZ));
+    ASSERT_TRUE(base.success);
+
+    const std::array<Point2d, 4> profile{{{0.0, -200.0}, {700.0, -200.0}, {500.0, 0.0}, {0.0, 0.0}}};
+    std::vector<SCPoint3d> firstCap;
+    std::vector<SCPoint3d> secondCap;
+    firstCap.reserve(profile.size());
+    secondCap.reserve(profile.size());
+    for (const Point2d& point : profile)
+    {
+        firstCap.emplace_back(kBoundaryX - point.x, kEdgeStartY, kTopZ + point.y);
+        secondCap.emplace_back(kBoundaryX - point.x, kEdgeEndY, kTopZ + point.y);
+    }
+
+    // 注意：C++ 函数参数求值顺序未指定，不能把 vertices.front() 与 std::move(vertices)
+    // 放在同一个 PolyhedronFace3d 构造调用里 —— move 可能在 front() 求值之前发生，
+    // 导致对已 moved-from 的空 vector 调用 front()（MSVC Debug 断言会触发崩溃）。
+    // 因此先把首顶点与平面存好，再把顶点移动给 loop。
+    const auto makeFace = [](std::vector<SCPoint3d> vertices) {
+        const SCPoint3d origin = vertices.front();
+        const SCVector3d normal = Geometry::Cross(vertices[1] - vertices[0], vertices[2] - vertices[0]);
+        return PolyhedronFace3d(SCPlane::FromPointAndNormal(origin, normal),
+                                PolyhedronLoop3d(std::move(vertices)));
+    };
+    std::vector<PolyhedronFace3d> attachmentFaces;
+    std::vector<SCPoint3d> reversedFirstCap = firstCap;
+    std::reverse(reversedFirstCap.begin(), reversedFirstCap.end());
+    attachmentFaces.push_back(makeFace(std::move(reversedFirstCap)));
+    attachmentFaces.push_back(makeFace(secondCap));
+    for (std::size_t index = 0; index < profile.size(); ++index)
+    {
+        const std::size_t next = (index + 1U) % profile.size();
+        attachmentFaces.push_back(makeFace(
+            {firstCap[index], firstCap[next], secondCap[next], secondCap[index]}));
+    }
+    const PolyhedronBody attachment(std::move(attachmentFaces));
+    ASSERT_TRUE(attachment.IsValid());
+    const auto attachmentBrep = ConvertToBrepBody(attachment);
+    ASSERT_TRUE(attachmentBrep.success);
+
+    const auto result = UnionBodies(base.body, attachmentBrep.body);
+
+    ASSERT_EQ(result.issue, BodyBooleanIssue3d::None) << result.message;
+    ASSERT_TRUE(result.IsSuccess()) << result.message;
+    double resultVolume = 0.0;
+    if (result.bodies.empty())
+    {
+        ASSERT_TRUE(result.body.IsValid());
+        ASSERT_EQ(result.body.ShellCount(), 1U);
+        EXPECT_TRUE(result.body.ShellAt(0).IsClosed());
+        resultVolume = Geometry::Volume(result.body);
+    }
+    else
+    {
+        EXPECT_TRUE(result.body.IsEmpty());
+        for (const auto& body : result.bodies)
+        {
+            ASSERT_TRUE(body.IsValid());
+            ASSERT_EQ(body.ShellCount(), 1U);
+            EXPECT_TRUE(body.ShellAt(0).IsClosed());
+            resultVolume += Geometry::Volume(body);
+        }
+    }
+    EXPECT_NEAR(resultVolume, Geometry::Volume(base.body) + Geometry::Volume(attachmentBrep.body), 1e-3);
 }
 
 TEST(BodyBoolean3dCapabilityTest, NonConvexIntersectionReturnsTwoDisconnectedComponents)

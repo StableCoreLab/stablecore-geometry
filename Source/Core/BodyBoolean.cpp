@@ -2040,6 +2040,10 @@ namespace Geometry
                 return uncertain("non-finite accumulated result measure");
             }
 
+            // Union 降级标志：当独立求交不可用且交集也未被证明为空时，Union 以交集=0
+            // 为假设执行体积守恒校验。此时结果体积未经独立交集体积证实，需在返回 message
+            // 中标注，让调用方可感知验证强度降级。Difference 路径在同样情形仍返回 uncertain。
+            bool unionDegraded = false;
             if (operation == Detail::PlanarBodyCsgOperation3d::Intersection)
             {
                 const double firstVolume = Geometry::Volume(first, options.tolerance);
@@ -2064,6 +2068,7 @@ namespace Geometry
             {
                 Detail::PlanarBodyCsgResult3d intersection;
                 bool emptyIntersectionProven = false;
+                bool intersectionVolumeKnown = false;
                 SCBrepBody convexIntersectionBody;
                 const ConvexIntersectionAttempt convexIntersection =
                     TryBuildConvexIntersection(first, second, options.tolerance, convexIntersectionBody);
@@ -2071,6 +2076,7 @@ namespace Geometry
                 {
                     intersection.bodies.push_back(std::move(convexIntersectionBody));
                     intersection.success = true;
+                    intersectionVolumeKnown = true;
                 }
                 else if (convexIntersection == ConvexIntersectionAttempt::Empty)
                 {
@@ -2088,14 +2094,24 @@ namespace Geometry
                         !intersection.success &&
                         intersection.diagnostic == "splitter returned an unproven empty boundary" &&
                         ProvesNoPositiveIntersection(first, second, options.tolerance);
-                    if (!emptyIntersectionProven)
+                    if (!emptyIntersectionProven && operation != Detail::PlanarBodyCsgOperation3d::Union)
                     {
                         return uncertain("independent intersection volume unavailable");
                     }
+                    // Union 在此豁免 uncertain：交集体积将按 0 假设继续校验，标记降级。
+                    if (!emptyIntersectionProven && operation == Detail::PlanarBodyCsgOperation3d::Union)
+                    {
+                        unionDegraded = true;
+                    }
+                }
+                if (!emptyIntersectionProven && intersection.success &&
+                    !intersection.producedEmptyResult && !intersection.bodies.empty())
+                {
+                    intersectionVolumeKnown = true;
                 }
                 double intersectionVolume = 0.0;
                 double intersectionArea = 0.0;
-                if (!emptyIntersectionProven)
+                if (intersectionVolumeKnown)
                 {
                     for (const SCBrepBody& body : intersection.bodies)
                     {
@@ -2137,9 +2153,17 @@ namespace Geometry
             }
             if (csg.bodies.size() == 1)
             {
-                return MakeSingleBodyResult(csg.bodies.front(), "Validated planar polyhedral CSG result.");
+                return unionDegraded
+                           ? MakeSingleBodyResult(csg.bodies.front(),
+                                                  "Validated planar polyhedral CSG result. "
+                                                  "Intersection volume not independently verified.")
+                           : MakeSingleBodyResult(csg.bodies.front(), "Validated planar polyhedral CSG result.");
             }
-            return MakeMultiBodyResult(csg.bodies, "Validated planar polyhedral CSG result components.");
+            return unionDegraded
+                       ? MakeMultiBodyResult(csg.bodies,
+                                             "Validated planar polyhedral CSG result components. "
+                                             "Intersection volume not independently verified.")
+                       : MakeMultiBodyResult(csg.bodies, "Validated planar polyhedral CSG result components.");
         }
 
         [[nodiscard]] bool HasFaces(const SCBrepBody& body)

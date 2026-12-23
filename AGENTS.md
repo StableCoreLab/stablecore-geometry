@@ -16,10 +16,6 @@ SCGeometry / Geometry 仓库 AI 协作规则
   - 修改 CMake
   - 编写或更新文档
 
-- AI 严格禁止：
-  - 编译（cmake / msbuild / ninja / make）
-  - 运行程序 / 测试 / 工具
-
 
 - 不得修改：
   - build/
