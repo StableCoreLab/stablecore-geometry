@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cmath>
 #include <vector>
 
 #include "Core/GeometryEvidence.h"
@@ -177,5 +178,32 @@ namespace Geometry
     ClassifyParallelSegmentProjection(const SCLineSegment2d& first,
                                       const SCLineSegment2d& second,
                                       const SCParallelSegmentProjectionTolerance2d& tolerance);
+
+    struct GEOMETRY_API SCPolylineOverlapLength2dWithStatus
+    {
+        SCGeometryOperationState state{SCGeometryOperationState::InvalidInput};
+        bool payloadValid{false};
+        double firstPathLength{0.0};
+        double secondPathLength{0.0};
+
+        [[nodiscard]] bool IsValid() const
+        {
+            return payloadValid && (state == SCGeometryOperationState::HasResult ||
+                                    state == SCGeometryOperationState::NoResult) &&
+                   std::isfinite(firstPathLength) && firstPathLength >= 0.0 &&
+                   std::isfinite(secondPathLength) && secondPathLength >= 0.0 &&
+                   ((state == SCGeometryOperationState::HasResult &&
+                     firstPathLength > 0.0 && secondPathLength > 0.0) ||
+                    (state == SCGeometryOperationState::NoResult &&
+                     firstPathLength == 0.0 && secondPathLength == 0.0));
+        }
+    };
+
+    // 精确计算两条开放线/圆弧路径的曲线重合长度。eps 单位为路径坐标长度。
+    // 无重合返回 NoResult 且 payloadValid=true；任一路径自重合导致唯一长度无法确定时返回 NonUnique，
+    // 不返回部分累计值。
+    [[nodiscard]] GEOMETRY_API SCPolylineOverlapLength2dWithStatus MeasurePolylineOverlapLength2d(
+        const SCPolyline2d& first, const SCPolyline2d& second,
+        double eps = Geometry::kDefaultEpsilon);
 }  // namespace Geometry
 

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -430,5 +431,102 @@ namespace Geometry
             return SCParallelSegmentProjectionRelation2d::EndpointTouch;
         }
         return SCParallelSegmentProjectionRelation2d::PositiveLengthIntersection;
+    }
+
+    SCPolylineOverlapLength2dWithStatus MeasurePolylineOverlapLength2d(
+        const SCPolyline2d& first, const SCPolyline2d& second, double eps)
+    {
+        SCPolylineOverlapLength2dWithStatus result;
+        if (!std::isfinite(eps) || eps <= 0.0 || first.IsClosed() || second.IsClosed() ||
+            first.SegmentCount() == 0 || second.SegmentCount() == 0 ||
+            !first.IsValid(eps) || !second.IsValid(eps))
+        {
+            return result;
+        }
+
+        const auto hasSelfOverlap = [eps](const SCPolyline2d& path) {
+            for (std::size_t firstIndex = 0; firstIndex < path.SegmentCount(); ++firstIndex)
+            {
+                const std::unique_ptr<ISCSegment2d> firstSegment = path.SegmentAt(firstIndex);
+                if (firstSegment == nullptr || !firstSegment->IsValid()) return true;
+                for (std::size_t secondIndex = firstIndex + 1; secondIndex < path.SegmentCount(); ++secondIndex)
+                {
+                    const std::unique_ptr<ISCSegment2d> secondSegment = path.SegmentAt(secondIndex);
+                    if (secondSegment == nullptr || !secondSegment->IsValid()) return true;
+                    for (const SCSegmentIntersection2d& intersection :
+                         IntersectAll(*firstSegment, *secondSegment, eps))
+                    {
+                        if (intersection.kind != SCIntersectionKind2d::Overlap || intersection.pointCount != 2)
+                            continue;
+                        const double firstOverlap =
+                            std::abs(intersection.points[1].parameterOnFirst -
+                                     intersection.points[0].parameterOnFirst) * firstSegment->Length();
+                        const double secondOverlap =
+                            std::abs(intersection.points[1].parameterOnSecond -
+                                     intersection.points[0].parameterOnSecond) * secondSegment->Length();
+                        if (!std::isfinite(firstOverlap) || !std::isfinite(secondOverlap) ||
+                            firstOverlap > 0.0 || secondOverlap > 0.0) return true;
+                    }
+                }
+            }
+            return false;
+        };
+        if (hasSelfOverlap(first) || hasSelfOverlap(second))
+        {
+            result.state = SCGeometryOperationState::NonUnique;
+            return result;
+        }
+
+        long double firstTotal = 0.0L;
+        long double secondTotal = 0.0L;
+        for (std::size_t firstIndex = 0; firstIndex < first.SegmentCount(); ++firstIndex)
+        {
+            const std::unique_ptr<ISCSegment2d> firstSegment = first.SegmentAt(firstIndex);
+            if (firstSegment == nullptr || !firstSegment->IsValid()) return result;
+            for (std::size_t secondIndex = 0; secondIndex < second.SegmentCount(); ++secondIndex)
+            {
+                const std::unique_ptr<ISCSegment2d> secondSegment = second.SegmentAt(secondIndex);
+                if (secondSegment == nullptr || !secondSegment->IsValid()) return result;
+                for (const SCSegmentIntersection2d& intersection :
+                     IntersectAll(*firstSegment, *secondSegment, eps))
+                {
+                    if (intersection.kind != SCIntersectionKind2d::Overlap || intersection.pointCount != 2)
+                        continue;
+                    const double firstOverlap =
+                        std::abs(intersection.points[1].parameterOnFirst -
+                                 intersection.points[0].parameterOnFirst) * firstSegment->Length();
+                    const double secondOverlap =
+                        std::abs(intersection.points[1].parameterOnSecond -
+                                 intersection.points[0].parameterOnSecond) * secondSegment->Length();
+                    if (!std::isfinite(firstOverlap) || !std::isfinite(secondOverlap))
+                    {
+                        result.state = SCGeometryOperationState::Unknown;
+                        return result;
+                    }
+                    if (firstOverlap <= 0.0 || secondOverlap <= 0.0) continue;
+                    firstTotal += static_cast<long double>(firstOverlap);
+                    secondTotal += static_cast<long double>(secondOverlap);
+                }
+            }
+        }
+
+        if (!std::isfinite(firstTotal) || !std::isfinite(secondTotal) ||
+            firstTotal > static_cast<long double>(std::numeric_limits<double>::max()) ||
+            secondTotal > static_cast<long double>(std::numeric_limits<double>::max()))
+        {
+            result.state = SCGeometryOperationState::Unknown;
+            return result;
+        }
+        result.firstPathLength = static_cast<double>(firstTotal);
+        result.secondPathLength = static_cast<double>(secondTotal);
+        if ((firstTotal > 0.0L) != (secondTotal > 0.0L))
+        {
+            result.state = SCGeometryOperationState::Unknown;
+            return result;
+        }
+        result.state = firstTotal > 0.0L ? SCGeometryOperationState::HasResult
+                                        : SCGeometryOperationState::NoResult;
+        result.payloadValid = true;
+        return result;
     }
 }  // namespace Geometry
